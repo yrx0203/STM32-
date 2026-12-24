@@ -1,0 +1,1508 @@
+# -*- coding: utf-8 -*-
+"""
+XY 平台串口调试助手 · 蛇形走位控制器
+=====================================================
+
+协议（ASCII，帧尾固定 \\r\\n）
+    PC -> MCU :  G <x>,<y>\\r\\n        移动到目标脉冲坐标
+    MCU -> PC :  R\\r\\n                已到达目标
+    PC -> MCU :  P\\r\\n                查询当前位置
+    MCU -> PC :  <x>,<y>,<extra>\\r\\n  例：-1884527,-1878624,79586
+
+自动流程（每个目标点 = 1 组 3 条报文）
+    发 G  ->  等 R  ->  发 P  ->  解析坐标  ->  下一个目标点
+
+依赖：pip install PyQt5 pyserial
+运行：python xy_stage_console.py
+"""
+
+import csv
+import html
+import json
+import os
+import queue
+import re
+import sys
+import time
+from collections import deque
+from datetime import datetime
+
+import serial
+import serial.tools.list_ports
+
+from PyQt5.QtCore import QPointF, Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
+from PyQt5.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
+                             QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
+                             QGroupBox, QHBoxLayout, QLabel, QLineEdit,
+                             QMainWindow, QMessageBox, QPlainTextEdit,
+                             QProgressBar, QPushButton, QSizePolicy, QSpinBox,
+                             QSplitter, QTabWidget, QVBoxLayout, QWidget)
+
+APP_TITLE = "XY 平台串口调试助手 · 蛇形走位控制器"
+LIMIT = 2500000
+CRLF = "\r\n"
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+BP_FILE = os.path.join(APP_DIR, "xy_breakpoint.json")
+
+CLR_TX = "#185FA5"
+CLR_RX = "#0F6E56"
+CLR_WARN = "#BA7517"
+CLR_ERR = "#A32D2D"
+CLR_INFO = "#5F5E5A"
+
+COORD_RE = re.compile(r"^\s*([+-]?\d+)\s*,\s*([+-]?\d+)\s*(?:,\s*([+-]?\d+)\s*)?$")
+
+PARITY_ITEMS = [("无 None", "N"), ("偶 Even", "E"), ("奇 Odd", "O"),
+                ("标记 Mark", "M"), ("空格 Space", "S")]
+FLOW_ITEMS = [("无", (False, False)), ("RTS/CTS", (False, True)), ("XON/XOFF", (True, False))]
+
+
+# ----------------------------------------------------------------------------
+# 通用工具
+# ----------------------------------------------------------------------------
+def esc_text(s):
+    """把不可见控制字符转成可读文本，方便在日志里核对报文。"""
+    return s.replace("\r", r"\r").replace("\n", r"\n").replace("\t", r"\t")
+
+
+def axis_values(a, b, step):
+    """生成 a->b（含两端）的坐标序列，最后一点强制落在 b 上。"""
+    step = max(1, abs(int(step)))
+    if a == b:
+        return [a]
+    sign = 1 if b > a else -1
+    n = abs(b - a) // step
+    vals = [a + sign * i * step for i in range(n + 1)]
+    if vals[-1] != b:
+        vals.append(b)
+    return vals
+
+
+def build_points(x0, y0, x1, y1, step, mode):
+    """生成走位点表。mode: raster 单向扫描 / snake 来回蛇形。"""
+    xs = axis_values(x0, x1, step)
+    ys = axis_values(y0, y1, step)
+    pts = []
+    for row, y in enumerate(ys):
+        seq = xs if (mode == "raster" or row % 2 == 0) else list(reversed(xs))
+        for x in seq:
+            pts.append((x, y))
+    return pts
+
+
+# ----------------------------------------------------------------------------
+# 串口工作线程：负责全部读写、分帧、状态机
+# ----------------------------------------------------------------------------
+class SerialWorker(QThread):
+    ev_log = pyqtSignal(str, str)             # (tag, text)
+    ev_opened = pyqtSignal(bool, str)         # (ok, info)
+    ev_closed = pyqtSignal(str)               # reason
+    ev_position = pyqtSignal(int, int, object)  # x, y, extra
+    ev_ready = pyqtSignal()                   # 收到 R
+    ev_progress = pyqtSignal(int, int, int, int)  # idx, total, tx, ty
+    ev_point = pyqtSignal(object)             # 单点结果 dict
+    ev_auto_end = pyqtSignal(str, str)        # (reason, detail) reason: done/abort
+    ev_state = pyqtSignal(str)                # 状态机描述
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._q = queue.Queue()
+        self.ser = None
+        self._alive = True
+        self._buf = bytearray()
+
+        self.auto_active = False
+        self.auto_paused = False
+        self.show_ignored = False
+        self.phase = "IDLE"
+        self.points = []
+        self.total = 0
+        self.idx = 0
+        self.cfg = {}
+        self._deadline = None
+        self._next_at = None
+        self._target = None
+        self._point_t0 = 0.0
+        self._run_t0 = 0.0
+        self._tx_cnt = 0
+        self._rx_cnt = 0
+
+    # -- 外部接口 ------------------------------------------------------------
+    def post(self, cmd, **kw):
+        self._q.put((cmd, kw))
+
+    def shutdown(self, timeout=3000):
+        self._alive = False
+        self.wait(timeout)
+
+    # -- 主循环 --------------------------------------------------------------
+    def run(self):
+        while self._alive:
+            self._drain()
+            if self.ser is not None and self.ser.is_open:
+                try:
+                    data = self.ser.read(256)
+                except Exception as exc:
+                    self._fail("串口读取异常：%s" % exc)
+                    self.msleep(50)
+                    continue
+                if data:
+                    self._rx_cnt += len(data)
+                    self._buf.extend(data)
+                    self._split_frames()
+            else:
+                self.msleep(15)
+            self._tick()
+        try:
+            if self.ser is not None and self.ser.is_open:
+                self.ser.close()
+        except Exception:
+            pass
+
+    def _drain(self):
+        while True:
+            try:
+                cmd, kw = self._q.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                if cmd == "open":
+                    self._do_open(**kw)
+                elif cmd == "close":
+                    self._do_close("用户关闭")
+                elif cmd == "send":
+                    self._send(kw["text"], kw.get("eol", CRLF))
+                elif cmd == "send_raw":
+                    self._send_raw(kw["data"], kw.get("label"))
+                elif cmd == "auto":
+                    self._auto_start(dict(kw))
+                elif cmd == "stop":
+                    self._auto_stop("用户停止")
+                elif cmd == "pause":
+                    self._auto_pause(kw["flag"])
+                elif cmd == "ignored":
+                    self.show_ignored = bool(kw.get("flag", False))
+            except Exception as exc:
+                self.ev_log.emit("ERR", "命令 [%s] 执行失败：%s" % (cmd, exc))
+
+    # -- 串口开关 ------------------------------------------------------------
+    def _do_open(self, port, baud, bytesize, parity, stopbits, xonxoff, rtscts):
+        self._do_close("重新打开", silent=True)
+        try:
+            ser = serial.Serial()
+            ser.port = port
+            ser.baudrate = int(baud)
+            ser.bytesize = int(bytesize)
+            ser.parity = parity
+            ser.stopbits = float(stopbits)
+            ser.timeout = 0.02
+            ser.write_timeout = 1.0
+            ser.xonxoff = bool(xonxoff)
+            ser.rtscts = bool(rtscts)
+            ser.open()
+            ser.reset_input_buffer()
+            ser.reset_output_buffer()
+            self.ser = ser
+            self._buf.clear()
+            self.ev_opened.emit(True, port)
+            sb = int(stopbits) if float(stopbits) == int(stopbits) else stopbits
+            self.ev_log.emit("INFO", "串口已打开：%s @ %s %s%s%s"
+                             % (port, baud, bytesize, parity, sb))
+        except Exception as exc:
+            self.ser = None
+            self.ev_opened.emit(False, str(exc))
+
+    def _do_close(self, reason="", silent=False):
+        if self.ser is not None:
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+            self.ser = None
+        if self.auto_active:
+            self._auto_stop("串口已关闭（%s）" % reason if reason else "串口已关闭")
+        if not silent:
+            self.ev_closed.emit(reason)
+            if reason:
+                self.ev_log.emit("INFO", "串口已关闭：%s" % reason)
+
+    def _fail(self, msg):
+        self.ev_log.emit("ERR", msg)
+        if self.auto_active:
+            self._auto_stop(msg)
+        try:
+            if self.ser is not None:
+                self.ser.close()
+        except Exception:
+            pass
+        self.ser = None
+        self.ev_closed.emit(msg)
+
+    # -- 发送 ----------------------------------------------------------------
+    def _write_bytes(self, payload):
+        if not (self.ser is not None and self.ser.is_open):
+            self.ev_log.emit("ERR", "串口未打开，发送失败")
+            return False
+        try:
+            self.ser.write(payload)
+            self.ser.flush()
+        except Exception as exc:
+            self._fail("发送失败：%s" % exc)
+            return False
+        self._tx_cnt += 1
+        return True
+
+    def _send(self, text, eol=CRLF):
+        if self._write_bytes((text + eol).encode("ascii", "replace")):
+            self.ev_log.emit("TX", esc_text(text + eol))
+            return True
+        return False
+
+    def _send_raw(self, data, label=None):
+        if self._write_bytes(bytes(data)):
+            self.ev_log.emit("TX", label if label else bytes(data).hex(" ").upper())
+            return True
+        return False
+
+    # -- 接收分帧 ------------------------------------------------------------
+    def _split_frames(self):
+        while True:
+            i = self._buf.find(b"\n")
+            if i < 0:
+                break
+            raw = bytes(self._buf[:i + 1])
+            del self._buf[:i + 1]
+            self._handle_frame(raw)
+        if len(self._buf) > 4096:
+            self.ev_log.emit("WARN", "接收缓冲区无换行，丢弃 %d 字节" % len(self._buf))
+            self._buf.clear()
+
+    def _handle_frame(self, raw):
+        text = raw.decode("ascii", "replace").strip("\r\n").strip("\x00")
+        body = text.strip()
+        if not body:
+            return
+
+        # 1) 有效到位应答：整行严格等于 R，才认为“已到达”
+        if body.upper() == "R":
+            self.ev_log.emit("RX", esc_text(body) + r"\r\n")
+            self.ev_ready.emit()
+            if self.auto_active and self.phase == "WAIT_R":
+                if self.cfg.get("query_p", True):
+                    self._send("P")
+                    self.phase = "WAIT_P"
+                    self.ev_state.emit("等待位置回读")
+                    self._deadline = time.monotonic() + float(self.cfg.get("p_timeout", 5.0))
+                else:
+                    self._complete_point(None)
+            return
+
+        # 2) 位置回读：形如 -1884527,-1878624,79586
+        m = COORD_RE.match(body)
+        if m:
+            self.ev_log.emit("RX", esc_text(body) + r"\r\n")
+            x, y = int(m.group(1)), int(m.group(2))
+            extra = int(m.group(3)) if m.group(3) is not None else None
+            self.ev_position.emit(x, y, extra)
+            if self.auto_active and self.phase == "WAIT_P":
+                self._complete_point((x, y, extra))
+            return
+
+        # 3) 其余一律当作 MCU 的调试信息
+        if self.auto_active:
+            # 自动走位期间直接丢弃：不参与状态机、不重置 R 超时、不停机
+            if self.show_ignored:
+                self.ev_log.emit("IGN", esc_text(body) + r"\r\n")
+            return
+        # 手动调试时原样显示，方便排查
+        self.ev_log.emit("RX", esc_text(body) + r"\r\n")
+
+    # -- 自动走位 ------------------------------------------------------------
+    def _auto_start(self, cfg):
+        if not (self.ser is not None and self.ser.is_open):
+            self.ev_auto_end.emit("abort", "串口未打开")
+            return
+        pts = build_points(cfg["x0"], cfg["y0"], cfg["x1"], cfg["y1"],
+                           cfg["step"], cfg["mode"])
+        start = max(0, min(int(cfg.get("start", 0)), len(pts) - 1))
+        self.points = pts
+        self.total = len(pts)
+        self.idx = start
+        self.cfg = cfg
+        self.auto_active = True
+        self.auto_paused = False
+        self.phase = "IDLE"
+        self._deadline = None
+        self._next_at = None
+        self._run_t0 = time.monotonic()
+        try:
+            self.ser.reset_input_buffer()
+        except Exception:
+            pass
+        self._buf.clear()
+        mode_txt = "单向扫描" if cfg["mode"] == "raster" else "来回蛇形"
+        self.ev_log.emit("INFO", "===== 自动走位开始：共 %d 点，从第 %d 点起，%s ====="
+                         % (self.total, start + 1, mode_txt))
+        self._next_point()
+
+    def _next_point(self):
+        if not self.auto_active:
+            return
+        if self.auto_paused:
+            if self.phase != "PAUSED":
+                self.phase = "PAUSED"
+                self.ev_state.emit("已暂停")
+            return
+        if self.idx >= self.total:
+            self._auto_stop("", done=True)
+            return
+        x, y = self.points[self.idx]
+        self._target = (x, y)
+        self._point_t0 = time.monotonic()
+        self.ev_progress.emit(self.idx, self.total, x, y)
+        if not self._send("G %d,%d" % (x, y)):
+            self._auto_stop("发送 G 指令失败")
+            return
+        self.phase = "WAIT_R"
+        self.ev_state.emit("等待到位 R（第 %d/%d 点）" % (self.idx + 1, self.total))
+        self._deadline = time.monotonic() + float(self.cfg.get("r_timeout", 10.0))
+
+    def _complete_point(self, pos):
+        tx, ty = self._target if self._target else (0, 0)
+        fx = fy = None
+        dx = dy = None
+        status = "到位"
+        if pos:
+            fx, fy = pos[0], pos[1]
+            dx, dy = fx - tx, fy - ty
+            tol = int(self.cfg.get("tol", 0) or 0)
+            if tol and (abs(dx) > tol or abs(dy) > tol):
+                status = "超差"
+        else:
+            status = "位置未知"
+        rec = {
+            "idx": self.idx + 1,
+            "tx": tx, "ty": ty,
+            "fx": fx, "fy": fy,
+            "extra": pos[2] if pos else None,
+            "dx": dx, "dy": dy,
+            "status": status,
+            "cost_ms": int((time.monotonic() - self._point_t0) * 1000),
+        }
+        self.ev_point.emit(rec)
+        self.idx += 1
+        self.phase = "IDLE"
+        self._deadline = None
+        delay = int(self.cfg.get("delay_ms", 0) or 0)
+        if delay > 0 and self.idx < self.total:
+            self._next_at = time.monotonic() + delay / 1000.0
+        else:
+            self._next_at = None
+            self._next_point()
+
+    def _auto_stop(self, reason, done=False):
+        was_active = self.auto_active
+        self.auto_active = False
+        self.auto_paused = False
+        self.phase = "DONE" if done else "IDLE"
+        self._deadline = None
+        self._next_at = None
+        if not was_active:
+            if done:
+                self.ev_auto_end.emit("done", "没有需要执行的点")
+            return
+        if done:
+            cost = time.monotonic() - self._run_t0
+            msg = "===== 走位完成：%d 点，用时 %.1f 秒 =====" % (self.total, cost)
+            self.ev_log.emit("INFO", msg)
+            self.ev_auto_end.emit("done", msg)
+        else:
+            self.ev_log.emit("ERR", "===== 走位停止：%s =====" % reason)
+            self.ev_auto_end.emit("abort", reason)
+
+    def _auto_pause(self, flag):
+        if not self.auto_active:
+            return
+        self.auto_paused = bool(flag)
+        if self.auto_paused:
+            self.ev_log.emit("INFO", "已暂停：不再下发新目标点（当前点在等待回复）")
+            self.ev_state.emit("已暂停")
+        else:
+            self.ev_log.emit("INFO", "继续运行")
+            if self.phase in ("IDLE", "PAUSED"):
+                self._next_point()
+
+    def _tick(self):
+        now = time.monotonic()
+        if (not self.auto_paused) and self._next_at is not None and now >= self._next_at:
+            self._next_at = None
+            self._next_point()
+        if self.auto_active and self._deadline is not None and now > self._deadline:
+            if self.phase == "WAIT_R":
+                self._auto_stop("第 %d 点等待 R 超时（%.1f s）"
+                                % (self.idx + 1, float(self.cfg.get("r_timeout", 10.0))))
+            elif self.phase == "WAIT_P":
+                self.ev_log.emit("WARN", "第 %d 点 P 查询超时，位置未知，继续" % (self.idx + 1))
+                self._deadline = None
+                self._complete_point(None)
+
+
+# ----------------------------------------------------------------------------
+# 轨迹画布
+# ----------------------------------------------------------------------------
+class TrajectoryCanvas(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(360, 320)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.done = deque(maxlen=40000)
+        self.target = None
+        self.feedback = None
+        self.bounds = (-LIMIT, -LIMIT, LIMIT, LIMIT)
+        self._font = QFont("Microsoft YaHei UI", 8)
+
+    def reset(self):
+        self.done.clear()
+        self.target = None
+        self.feedback = None
+        self.update()
+
+    def add_point(self, x, y):
+        self.done.append((x, y))
+        self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        rect = self.rect().adjusted(1, 1, -2, -2)
+        p.fillRect(self.rect(), QColor("#FFFFFF"))
+        p.setPen(QPen(QColor("#D3D1C7"), 1))
+        p.drawRect(rect)
+
+        m = 42
+        area = rect.adjusted(m, m, -m, -m)
+        x0, y0, x1, y1 = self.bounds
+        w = max(1, x1 - x0)
+        h = max(1, y1 - y0)
+
+        def mp(x, y):
+            u = (x - x0) / w
+            v = (y - y0) / h
+            return QPointF(area.left() + u * area.width(),
+                           area.bottom() - v * area.height())
+
+        # 网格
+        p.setPen(QPen(QColor("#EDEBE4"), 1))
+        for i in range(1, 5):
+            gx = area.left() + area.width() * i / 5.0
+            gy = area.top() + area.height() * i / 5.0
+            p.drawLine(QPointF(gx, area.top()), QPointF(gx, area.bottom()))
+            p.drawLine(QPointF(area.left(), gy), QPointF(area.right(), gy))
+        mid_x = area.left() + area.width() / 2.0
+        mid_y = area.top() + area.height() / 2.0
+        p.setPen(QPen(QColor("#C8C6BC"), 1, Qt.DashLine))
+        p.drawLine(QPointF(mid_x, area.top()), QPointF(mid_x, area.bottom()))
+        p.drawLine(QPointF(area.left(), mid_y), QPointF(area.right(), mid_y))
+
+        # 已走轨迹
+        if self.done:
+            poly = QPolygonF([mp(x, y) for x, y in self.done])
+            pen = QPen(QColor(CLR_TX), 3)
+            pen.setCapStyle(Qt.RoundCap)
+            p.setPen(pen)
+            p.drawPoints(poly)
+
+        # 当前目标
+        if self.target:
+            tp = mp(*self.target)
+            p.setPen(QPen(QColor(CLR_ERR), 1, Qt.DashLine))
+            p.drawLine(QPointF(tp.x() - 9, tp.y()), QPointF(tp.x() + 9, tp.y()))
+            p.drawLine(QPointF(tp.x(), tp.y() - 9), QPointF(tp.x(), tp.y() + 9))
+            p.setPen(QPen(QColor(CLR_ERR), 1))
+            p.drawEllipse(tp, 6, 6)
+
+        # 当前反馈位置
+        if self.feedback:
+            fp = mp(*self.feedback)
+            p.setPen(QPen(QColor(CLR_RX), 1))
+            p.setBrush(QColor(CLR_RX))
+            p.drawEllipse(fp, 4, 4)
+            p.setBrush(Qt.NoBrush)
+
+        # 坐标标注
+        p.setFont(self._font)
+        p.setPen(QPen(QColor("#888780")))
+        p.drawText(area.left(), area.bottom() + 22, "%d, %d" % (x0, y0))
+        p.drawText(area.right() - 74, area.bottom() + 22, "%d" % x1)
+        p.drawText(area.left() - 30, area.top() + 8, "%d" % y1)
+        p.drawText(area.right() + 6, area.bottom(), "X")
+        p.drawText(area.left() - 10, area.top() - 8, "Y")
+        p.drawText(area.left(), area.top() - 18, "已走 %d 点" % len(self.done))
+
+
+# ----------------------------------------------------------------------------
+# 主窗口
+# ----------------------------------------------------------------------------
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_TITLE)
+        self.resize(1380, 880)
+        self.setMinimumSize(1180, 720)
+
+        self.worker = SerialWorker()
+        self.records = []
+        self._log_records = deque(maxlen=6000)
+        self._logbuf = []
+        self._need_rebuild = False
+        self._port_open = False
+        self._auto_running = False
+        self._done_count = 0
+        self._total_points = 0
+
+        self._build_ui()
+        self._connect_worker()
+        self._load_breakpoint()
+
+        self._log_timer = QTimer(self)
+        self._log_timer.timeout.connect(self._flush_log)
+        self._log_timer.start(120)
+
+        self._bp_timer = QTimer(self)
+        self._bp_timer.timeout.connect(self._save_breakpoint)
+        self._bp_timer.start(5000)
+
+        self.worker.start()
+        self.refresh_ports()
+        self.update_estimate()
+        self.log("INFO", "就绪：选择串口 → 打开串口 → 手动调试或启动自动走位")
+
+    # ------------------------------------------------------------------ UI --
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(10, 10, 10, 4)
+        root.setSpacing(8)
+
+        root.addWidget(self._build_topbar())
+
+        split = QSplitter(Qt.Horizontal)
+        split.setChildrenCollapsible(False)
+        split.setHandleWidth(8)
+        split.addWidget(self._build_left())
+        split.addWidget(self._build_right())
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        split.setSizes([390, 980])
+        root.addWidget(split, 1)
+
+        self._build_statusbar()
+
+    def _build_topbar(self):
+        box = QFrame()
+        box.setObjectName("topbar")
+        box.setStyleSheet("#topbar{background:#F7F6F2;border:1px solid #D3D1C7;"
+                          "border-radius:10px;}")
+        h = QHBoxLayout(box)
+        h.setContentsMargins(12, 8, 12, 8)
+        h.setSpacing(8)
+
+        h.addWidget(QLabel("端口"))
+        self.cb_port = QComboBox()
+        self.cb_port.setEditable(True)
+        self.cb_port.setMinimumWidth(200)
+        h.addWidget(self.cb_port)
+
+        self.btn_refresh = QPushButton("刷新")
+        self.btn_refresh.setFixedWidth(56)
+        self.btn_refresh.clicked.connect(self.refresh_ports)
+        h.addWidget(self.btn_refresh)
+
+        h.addSpacing(6)
+        h.addWidget(QLabel("波特率"))
+        self.cb_baud = QComboBox()
+        self.cb_baud.setEditable(True)
+        for b in ["9600", "19200", "38400", "57600", "115200",
+                  "230400", "460800", "921600"]:
+            self.cb_baud.addItem(b)
+        self.cb_baud.setCurrentText("115200")
+        self.cb_baud.setFixedWidth(94)
+        h.addWidget(self.cb_baud)
+
+        h.addWidget(QLabel("数据位"))
+        self.cb_data = QComboBox()
+        for d in (5, 6, 7, 8):
+            self.cb_data.addItem(str(d), d)
+        self.cb_data.setCurrentIndex(3)
+        self.cb_data.setFixedWidth(56)
+        h.addWidget(self.cb_data)
+
+        h.addWidget(QLabel("校验"))
+        self.cb_parity = QComboBox()
+        for txt, code in PARITY_ITEMS:
+            self.cb_parity.addItem(txt, code)
+        self.cb_parity.setFixedWidth(88)
+        h.addWidget(self.cb_parity)
+
+        h.addWidget(QLabel("停止位"))
+        self.cb_stop = QComboBox()
+        for s in ("1", "1.5", "2"):
+            self.cb_stop.addItem(s)
+        self.cb_stop.setFixedWidth(58)
+        h.addWidget(self.cb_stop)
+
+        h.addWidget(QLabel("流控"))
+        self.cb_flow = QComboBox()
+        for txt, _v in FLOW_ITEMS:
+            self.cb_flow.addItem(txt)
+        self.cb_flow.setFixedWidth(90)
+        h.addWidget(self.cb_flow)
+
+        h.addStretch(1)
+
+        self.lbl_dot = QLabel()
+        self.lbl_dot.setFixedSize(10, 10)
+        self.lbl_dot.setStyleSheet("background:#B4B2A9;border-radius:5px;")
+        h.addWidget(self.lbl_dot)
+
+        self.lbl_conn = QLabel("未连接")
+        self.lbl_conn.setStyleSheet("color:#5F5E5A;")
+        h.addWidget(self.lbl_conn)
+
+        self.btn_open = QPushButton("打开串口")
+        self.btn_open.setFixedWidth(104)
+        self.btn_open.setCursor(Qt.PointingHandCursor)
+        self._style_open_btn(False)
+        self.btn_open.clicked.connect(self.toggle_port)
+        h.addWidget(self.btn_open)
+        return box
+
+    def _style_open_btn(self, opened):
+        if opened:
+            css = ("QPushButton{background:#A32D2D;color:#FFFFFF;border:none;"
+                   "border-radius:6px;padding:6px 8px;font-weight:500;}"
+                   "QPushButton:hover{background:#8C2626;}")
+        else:
+            css = ("QPushButton{background:#1D9E75;color:#FFFFFF;border:none;"
+                   "border-radius:6px;padding:6px 8px;font-weight:500;}"
+                   "QPushButton:hover{background:#178A65;}")
+        self.btn_open.setStyleSheet(css)
+
+    def _build_left(self):
+        panel = QWidget()
+        v = QVBoxLayout(panel)
+        v.setContentsMargins(0, 0, 4, 0)
+        v.setSpacing(8)
+        v.addWidget(self._build_manual())
+        v.addWidget(self._build_auto())
+        v.addWidget(self._build_pos())
+        v.addStretch(1)
+        panel.setMinimumWidth(374)
+        panel.setMaximumWidth(560)
+        return panel
+
+    def _build_manual(self):
+        g = QGroupBox("手动发送")
+        v = QVBoxLayout(g)
+        v.setContentsMargins(10, 8, 10, 10)
+        v.setSpacing(6)
+
+        self.ed_send = QPlainTextEdit()
+        self.ed_send.setPlaceholderText("G 0,0")
+        self.ed_send.setFixedHeight(56)
+        self.ed_send.setFont(QFont("Consolas", 10))
+        v.addWidget(self.ed_send)
+
+        h = QHBoxLayout()
+        h.setSpacing(6)
+        h.addWidget(QLabel("结尾"))
+        self.cb_eol = QComboBox()
+        self.cb_eol.addItem(r"\r\n", CRLF)
+        self.cb_eol.addItem(r"\n", "\n")
+        self.cb_eol.addItem("无", "")
+        self.cb_eol.setFixedWidth(76)
+        h.addWidget(self.cb_eol)
+        self.chk_hex = QCheckBox("HEX")
+        h.addWidget(self.chk_hex)
+        h.addStretch(1)
+        self.btn_send = QPushButton("发送")
+        self.btn_send.setFixedWidth(72)
+        self.btn_send.clicked.connect(self.send_manual)
+        h.addWidget(self.btn_send)
+        v.addLayout(h)
+
+        h2 = QHBoxLayout()
+        h2.setSpacing(6)
+        self.btn_p = QPushButton("P 查询位置")
+        self.btn_p.clicked.connect(lambda: self.quick_send("P"))
+        self.btn_home = QPushButton("G 0,0 回零")
+        self.btn_home.clicked.connect(lambda: self.quick_send("G 0,0"))
+        h2.addWidget(self.btn_p)
+        h2.addWidget(self.btn_home)
+        v.addLayout(h2)
+        return g
+
+    def _build_auto(self):
+        g = QGroupBox("自动走位 · 蛇形扫描")
+        v = QVBoxLayout(g)
+        v.setContentsMargins(10, 8, 10, 10)
+        v.setSpacing(8)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
+        grid.setColumnMinimumWidth(0, 44)
+
+        def coord_spin(val):
+            s = QSpinBox()
+            s.setRange(-LIMIT, LIMIT)
+            s.setSingleStep(50000)
+            s.setGroupSeparatorShown(True)
+            s.setValue(val)
+            s.setFont(QFont("Consolas", 9))
+            s.setMinimumWidth(100)
+            return s
+
+        self.sp_x0 = coord_spin(-LIMIT)
+        self.sp_y0 = coord_spin(-LIMIT)
+        self.sp_x1 = coord_spin(LIMIT)
+        self.sp_y1 = coord_spin(LIMIT)
+
+        self.sp_step = QSpinBox()
+        self.sp_step.setRange(1000, 1000000)
+        self.sp_step.setSingleStep(1000)
+        self.sp_step.setValue(50000)
+        self.sp_step.setSuffix(" 脉冲")
+        self.sp_step.setGroupSeparatorShown(True)
+        self.sp_step.setFont(QFont("Consolas", 9))
+        self.sp_step.setMinimumWidth(100)
+
+        # 运动模式：两个可切换的大按钮，选中状态一眼可见
+        mode_css = ("QPushButton{background:#FFFFFF;border:1px solid #D3D1C7;"
+                    "border-radius:6px;padding:8px 10px;color:#5F5E5A;}"
+                    "QPushButton:hover{border-color:#185FA5;}"
+                    "QPushButton:checked{background:#185FA5;border:1px solid #185FA5;"
+                    "color:#FFFFFF;font-weight:500;}")
+
+        self.btn_raster = QPushButton("单向扫描")
+        self.btn_raster.setCheckable(True)
+        self.btn_raster.setChecked(True)
+        self.btn_raster.setStyleSheet(mode_css)
+        self.btn_raster.setMinimumHeight(34)
+        self.btn_raster.setToolTip("每一行都从 X 最小走到 X 最大，行末空回原点再进下一行")
+
+        self.btn_snake = QPushButton("来回蛇形")
+        self.btn_snake.setCheckable(True)
+        self.btn_snake.setStyleSheet(mode_css)
+        self.btn_snake.setMinimumHeight(34)
+        self.btn_snake.setToolTip("X 方向逐行交替，没有空回程，总行程约为单向的一半")
+
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.setExclusive(True)
+        self.mode_group.addButton(self.btn_raster)
+        self.mode_group.addButton(self.btn_snake)
+
+        self.dsp_rto = QDoubleSpinBox()
+        self.dsp_rto.setRange(0.5, 600.0)
+        self.dsp_rto.setSingleStep(0.5)
+        self.dsp_rto.setValue(10.0)
+        self.dsp_rto.setSuffix(" s")
+        self.dsp_rto.setFont(QFont("Consolas", 9))
+        self.dsp_rto.setMinimumWidth(100)
+
+        self.sp_delay = QSpinBox()
+        self.sp_delay.setRange(0, 60000)
+        self.sp_delay.setSingleStep(50)
+        self.sp_delay.setValue(0)
+        self.sp_delay.setSuffix(" ms")
+        self.sp_delay.setMinimumWidth(100)
+
+        self.sp_start = QSpinBox()
+        self.sp_start.setRange(0, 2000000)
+        self.sp_start.setValue(0)
+        self.sp_start.setGroupSeparatorShown(True)
+        self.sp_start.setMinimumWidth(100)
+        self.sp_start.setToolTip("从第几个点开始（0 = 从头开始），断点续跑用")
+
+        self.sp_tol = QSpinBox()
+        self.sp_tol.setRange(0, 200000)
+        self.sp_tol.setSingleStep(100)
+        self.sp_tol.setValue(0)
+        self.sp_tol.setSuffix(" 脉冲")
+        self.sp_tol.setGroupSeparatorShown(True)
+        self.sp_tol.setMinimumWidth(100)
+        self.sp_tol.setToolTip("反馈坐标与目标的允许偏差，0 = 不判定")
+
+        rows = [
+            ("起点 X", self.sp_x0, "起点 Y", self.sp_y0),
+            ("终点 X", self.sp_x1, "终点 Y", self.sp_y1),
+            ("步长", self.sp_step, "R 超时", self.dsp_rto),
+            ("点间延时", self.sp_delay, "偏差容限", self.sp_tol),
+            ("起始序号", self.sp_start, None, None),
+        ]
+        for r, (l1, w1, l2, w2) in enumerate(rows):
+            grid.addWidget(QLabel(l1), r, 0)
+            grid.addWidget(w1, r, 1)
+            if w2 is not None:
+                grid.addWidget(QLabel(l2), r, 2)
+                grid.addWidget(w2, r, 3)
+
+        self.btn_reset_bp = QPushButton("清零")
+        self.btn_reset_bp.setFixedWidth(62)
+        self.btn_reset_bp.setToolTip("把起始序号归零，从头开始走")
+        self.btn_reset_bp.clicked.connect(lambda: self.sp_start.setValue(0))
+        grid.addWidget(self.btn_reset_bp, 4, 3)
+
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        v.addLayout(grid)
+
+        # 运动模式选择（常驻可见，选中项为蓝底白字）
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(8)
+        lbl_mode = QLabel("运动模式")
+        lbl_mode.setStyleSheet("color:#2C2C2A;")
+        mode_row.addWidget(lbl_mode)
+        mode_row.addWidget(self.btn_raster, 1)
+        mode_row.addWidget(self.btn_snake, 1)
+        v.addLayout(mode_row)
+
+        self.lbl_est = QLabel("")
+        self.lbl_est.setStyleSheet("color:#5F5E5A;")
+        v.addWidget(self.lbl_est)
+
+        hb = QHBoxLayout()
+        hb.setSpacing(6)
+        self.btn_start = QPushButton("开始走位")
+        self.btn_start.setCursor(Qt.PointingHandCursor)
+        self.btn_start.setStyleSheet(
+            "QPushButton{background:#185FA5;color:#FFFFFF;border:none;border-radius:6px;"
+            "padding:7px 10px;font-weight:500;}QPushButton:hover{background:#124E8A;}"
+            "QPushButton:disabled{background:#C8C6BC;color:#FFFFFF;}")
+        self.btn_start.clicked.connect(self.start_auto)
+
+        self.btn_pause = QPushButton("暂停")
+        self.btn_pause.setEnabled(False)
+        self.btn_pause.clicked.connect(self.toggle_pause)
+
+        self.btn_stop = QPushButton("停止")
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.setStyleSheet(
+            "QPushButton{background:#FCEBEB;color:#A32D2D;border:1px solid #F7C1C1;"
+            "border-radius:6px;padding:7px 10px;}QPushButton:hover{background:#F7C1C1;}"
+            "QPushButton:disabled{background:#F4F3EE;color:#B4B2A9;border-color:#E4E2DA;}")
+
+        for b in (self.btn_start, self.btn_pause, self.btn_stop):
+            b.setMinimumHeight(32)
+        hb.addWidget(self.btn_start, 2)
+        hb.addWidget(self.btn_pause, 1)
+        hb.addWidget(self.btn_stop, 1)
+        v.addLayout(hb)
+
+        for w in (self.sp_x0, self.sp_y0, self.sp_x1, self.sp_y1, self.sp_step):
+            w.valueChanged.connect(self.update_estimate)
+        return g
+
+    def _val_label(self):
+        lb = QLabel("--")
+        lb.setFont(QFont("Consolas", 11))
+        lb.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        lb.setMinimumWidth(104)
+        lb.setStyleSheet("color:#2C2C2A;")
+        return lb
+
+    def _build_pos(self):
+        g = QGroupBox("实时位置（脉冲）")
+        grid = QGridLayout(g)
+        grid.setContentsMargins(10, 8, 10, 10)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(5)
+
+        self.lb_tx = self._val_label()
+        self.lb_ty = self._val_label()
+        self.lb_fx = self._val_label()
+        self.lb_fy = self._val_label()
+        self.lb_dx = self._val_label()
+        self.lb_dy = self._val_label()
+
+        pairs = [("目标", self.lb_tx, self.lb_ty, "#185FA5"),
+                 ("反馈", self.lb_fx, self.lb_fy, "#0F6E56"),
+                 ("上点偏差", self.lb_dx, self.lb_dy, "#5F5E5A")]
+        for r, (name, lx, ly, color) in enumerate(pairs):
+            nl = QLabel(name)
+            nl.setStyleSheet("color:%s;" % color)
+            grid.addWidget(nl, r, 0)
+            grid.addWidget(lx, r, 1)
+            nl2 = QLabel("Y")
+            nl2.setStyleSheet("color:#888780;")
+            grid.addWidget(nl2, r, 2)
+            grid.addWidget(ly, r, 3)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        return g
+
+    def _build_right(self):
+        tabs = QTabWidget()
+
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(8, 8, 8, 8)
+        v.setSpacing(6)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self.ed_filter = QLineEdit()
+        self.ed_filter.setPlaceholderText("过滤关键字")
+        self.ed_filter.setFixedWidth(180)
+        self.ed_filter.textChanged.connect(self._on_filter_changed)
+        bar.addWidget(self.ed_filter)
+
+        self.chk_tx = QCheckBox("TX")
+        self.chk_tx.setChecked(True)
+        self.chk_tx.stateChanged.connect(self._on_filter_changed)
+        self.chk_rx = QCheckBox("RX")
+        self.chk_rx.setChecked(True)
+        self.chk_rx.stateChanged.connect(self._on_filter_changed)
+        self.chk_warn = QCheckBox("告警")
+        self.chk_warn.setChecked(True)
+        self.chk_warn.stateChanged.connect(self._on_filter_changed)
+        bar.addWidget(self.chk_tx)
+        bar.addWidget(self.chk_rx)
+        bar.addWidget(self.chk_warn)
+
+        self.chk_ignored = QCheckBox("显示忽略帧")
+        self.chk_ignored.setChecked(False)
+        self.chk_ignored.setToolTip("自动走位期间 MCU 回复的调试信息默认丢弃；"
+                                    "勾选后以灰色 [IGN] 显示，仅用于排查")
+        self.chk_ignored.stateChanged.connect(self._on_ignored_toggled)
+        bar.addWidget(self.chk_ignored)
+
+        self.chk_scroll = QCheckBox("自动滚动")
+        self.chk_scroll.setChecked(True)
+        bar.addWidget(self.chk_scroll)
+
+        bar.addStretch(1)
+        btn_clear = QPushButton("清空")
+        btn_clear.setFixedWidth(60)
+        btn_clear.clicked.connect(self.clear_log)
+        btn_save = QPushButton("保存日志")
+        btn_save.setFixedWidth(82)
+        btn_save.clicked.connect(self.save_log)
+        bar.addWidget(btn_clear)
+        bar.addWidget(btn_save)
+        v.addLayout(bar)
+
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(6000)
+        self.log_view.setFont(QFont("Consolas", 9))
+        self.log_view.setStyleSheet(
+            "QPlainTextEdit{background:#FFFFFF;border:1px solid #E4E2DA;"
+            "border-radius:8px;padding:6px;}")
+        v.addWidget(self.log_view, 1)
+        tabs.addTab(page, "通信日志")
+
+        page2 = QWidget()
+        v2 = QVBoxLayout(page2)
+        v2.setContentsMargins(8, 8, 8, 8)
+        v2.setSpacing(6)
+        self.canvas = TrajectoryCanvas()
+        v2.addWidget(self.canvas, 1)
+
+        legend = QHBoxLayout()
+        legend.setSpacing(12)
+
+        def mark(color, text):
+            w = QWidget()
+            h = QHBoxLayout(w)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(5)
+            sq = QLabel()
+            sq.setFixedSize(10, 10)
+            sq.setStyleSheet("background:%s;border-radius:2px;" % color)
+            t = QLabel(text)
+            t.setStyleSheet("color:#5F5E5A;")
+            h.addWidget(sq)
+            h.addWidget(t)
+            return w
+
+        legend.addWidget(mark(CLR_TX, "已走轨迹"))
+        legend.addWidget(mark(CLR_ERR, "当前目标"))
+        legend.addWidget(mark(CLR_RX, "反馈位置"))
+        legend.addStretch(1)
+        btn_ct = QPushButton("清空轨迹")
+        btn_ct.setFixedWidth(82)
+        btn_ct.clicked.connect(self._clear_track)
+        btn_exp = QPushButton("导出 CSV")
+        btn_exp.setFixedWidth(86)
+        btn_exp.clicked.connect(self.export_csv)
+        legend.addWidget(btn_ct)
+        legend.addWidget(btn_exp)
+        v2.addLayout(legend)
+        tabs.addTab(page2, "轨迹视图")
+        return tabs
+
+    def _build_statusbar(self):
+        sb = self.statusBar()
+        sb.setStyleSheet("QStatusBar{background:#F7F6F2;border-top:1px solid #E4E2DA;}")
+        self.lbl_state = QLabel("空闲")
+        self.lbl_state.setStyleSheet("color:#5F5E5A;padding-left:6px;")
+        sb.addWidget(self.lbl_state)
+
+        self.lbl_count = QLabel("0 / 0")
+        self.lbl_count.setFont(QFont("Consolas", 9))
+        self.pbar = QProgressBar()
+        self.pbar.setFixedWidth(300)
+        self.pbar.setFixedHeight(14)
+        self.pbar.setTextVisible(False)
+        self.pbar.setRange(0, 1)
+        self.pbar.setValue(0)
+        self.pbar.setStyleSheet(
+            "QProgressBar{background:#E4E2DA;border:none;border-radius:7px;}"
+            "QProgressBar::chunk{background:#185FA5;border-radius:7px;}")
+        sb.addPermanentWidget(self.lbl_count)
+        sb.addPermanentWidget(self.pbar)
+
+    # ------------------------------------------------------------ 信号连接 --
+    def _connect_worker(self):
+        w = self.worker
+        w.ev_log.connect(self.on_log)
+        w.ev_opened.connect(self.on_opened)
+        w.ev_closed.connect(self.on_closed)
+        w.ev_position.connect(self.on_position)
+        w.ev_ready.connect(self.on_ready)
+        w.ev_progress.connect(self.on_progress)
+        w.ev_point.connect(self.on_point)
+        w.ev_auto_end.connect(self.on_auto_end)
+        w.ev_state.connect(self.on_state)
+
+    # ---------------------------------------------------------------- 串口 --
+    def refresh_ports(self):
+        cur = self.cb_port.currentText().strip()
+        self.cb_port.blockSignals(True)
+        self.cb_port.clear()
+        try:
+            ports = list(serial.tools.list_ports.comports())
+        except Exception:
+            ports = []
+        for p in ports:
+            desc = (p.description or "").strip()
+            self.cb_port.addItem("%s  %s" % (p.device, desc), p.device)
+        if ports:
+            self.cb_port.setCurrentIndex(0)
+        if cur:
+            self.cb_port.setEditText(cur)
+        self.cb_port.blockSignals(False)
+        if not ports:
+            self.log("INFO", "未发现可用串口，可直接在端口框里输入（如 COM3）")
+
+    def cur_port(self):
+        t = self.cb_port.currentText().strip()
+        idx = self.cb_port.currentIndex()
+        if idx >= 0 and t == self.cb_port.itemText(idx):
+            data = self.cb_port.itemData(idx)
+            if data:
+                return data
+        m = re.search(r"(COM\d+)", t, re.I)
+        return m.group(1) if m else t
+
+    def toggle_port(self):
+        if self._port_open:
+            self.worker.post("close")
+            return
+        port = self.cur_port()
+        if not port:
+            QMessageBox.warning(self, "提示", "请先选择或输入串口号")
+            return
+        try:
+            baud = int(self.cb_baud.currentText().strip())
+        except ValueError:
+            QMessageBox.warning(self, "提示", "波特率必须是整数")
+            return
+        try:
+            stopbits = float(self.cb_stop.currentText())
+        except ValueError:
+            stopbits = 1.0
+        xonxoff, rtscts = FLOW_ITEMS[self.cb_flow.currentIndex()][1]
+        self.worker.post("open", port=port, baud=baud,
+                         bytesize=self.cb_data.currentData(),
+                         parity=self.cb_parity.currentData(),
+                         stopbits=stopbits,
+                         xonxoff=xonxoff, rtscts=rtscts)
+
+    def on_opened(self, ok, info):
+        if ok:
+            self._port_open = True
+            self.btn_open.setText("关闭串口")
+            self._style_open_btn(True)
+            self.lbl_conn.setText("已连接 %s" % info)
+            self.lbl_conn.setStyleSheet("color:#0F6E56;")
+            self.lbl_dot.setStyleSheet("background:#1D9E75;border-radius:5px;")
+            self._set_params_enabled(False)
+        else:
+            self._port_open = False
+            self.lbl_conn.setText("打开失败")
+            self.lbl_conn.setStyleSheet("color:#A32D2D;")
+            self.lbl_dot.setStyleSheet("background:#E24B4A;border-radius:5px;")
+            QMessageBox.critical(self, "打开串口失败",
+                                 "%s\n\n检查：串口号是否正确、是否被其它软件占用、驱动是否安装。" % info)
+
+    def on_closed(self, reason):
+        self._port_open = False
+        self.btn_open.setText("打开串口")
+        self._style_open_btn(False)
+        self.lbl_conn.setText("未连接")
+        self.lbl_conn.setStyleSheet("color:#5F5E5A;")
+        self.lbl_dot.setStyleSheet("background:#B4B2A9;border-radius:5px;")
+        self._set_params_enabled(True)
+
+    def _set_params_enabled(self, flag):
+        for w in (self.cb_port, self.cb_baud, self.cb_data, self.cb_parity,
+                  self.cb_stop, self.cb_flow, self.btn_refresh):
+            w.setEnabled(flag)
+
+    # ---------------------------------------------------------------- 发送 --
+    def send_manual(self):
+        if not self._port_open:
+            QMessageBox.warning(self, "提示", "串口未打开")
+            return
+        text = self.ed_send.toPlainText().strip()
+        if not text:
+            return
+        if self.chk_hex.isChecked():
+            cleaned = text.replace("0x", "").replace("0X", "").replace(",", " ")
+            try:
+                data = bytes.fromhex(cleaned)
+            except ValueError:
+                QMessageBox.warning(self, "格式错误",
+                                    "HEX 发送示例：47 20 30 2C 30 0D 0A")
+                return
+            self.worker.post("send_raw", data=data, label=cleaned.upper())
+            return
+        eol = self.cb_eol.currentData()
+        for line in text.splitlines():
+            line = line.strip()
+            if line:
+                self.worker.post("send", text=line, eol=eol)
+
+    def quick_send(self, cmd):
+        if not self._port_open:
+            QMessageBox.warning(self, "提示", "串口未打开")
+            return
+        self.worker.post("send", text=cmd, eol=self.cb_eol.currentData())
+
+    # ---------------------------------------------------------------- 走位 --
+    def _cfg(self):
+        return dict(
+            x0=self.sp_x0.value(), y0=self.sp_y0.value(),
+            x1=self.sp_x1.value(), y1=self.sp_y1.value(),
+            step=self.sp_step.value(),
+            mode="snake" if self.btn_snake.isChecked() else "raster",
+            r_timeout=self.dsp_rto.value(),
+            p_timeout=5.0,
+            delay_ms=self.sp_delay.value(),
+            start=self.sp_start.value(),
+            tol=self.sp_tol.value(),
+            query_p=True,
+        )
+
+    def update_estimate(self):
+        if not hasattr(self, "sp_step"):
+            return
+        nx = len(axis_values(self.sp_x0.value(), self.sp_x1.value(), self.sp_step.value()))
+        ny = len(axis_values(self.sp_y0.value(), self.sp_y1.value(), self.sp_step.value()))
+        total = nx * ny
+        self.lbl_est.setText("共 %d 点（X %d × Y %d） · 每点 G → R → P"
+                             % (total, nx, ny))
+        if not self._auto_running:
+            self.sp_start.setMaximum(max(0, total - 1))
+            self.pbar.setRange(0, max(1, total))
+
+    def start_auto(self):
+        if not self._port_open:
+            QMessageBox.warning(self, "提示", "请先打开串口")
+            return
+        cfg = self._cfg()
+        pts = build_points(cfg["x0"], cfg["y0"], cfg["x1"], cfg["y1"],
+                           cfg["step"], cfg["mode"])
+        if cfg["start"] >= len(pts):
+            QMessageBox.warning(self, "提示",
+                                "起始序号 %d 超出总点数 %d" % (cfg["start"], len(pts)))
+            return
+        if cfg["step"] <= 0:
+            QMessageBox.warning(self, "提示", "步长必须大于 0")
+            return
+
+        self._total_points = len(pts)
+        if cfg["start"] == 0:
+            self.records.clear()
+            self.canvas.reset()
+            self._done_count = 0
+        self.pbar.setRange(0, len(pts))
+        self.pbar.setValue(cfg["start"])
+        self.lbl_count.setText("%d / %d" % (cfg["start"] + 1, len(pts)))
+        self._auto_running = True
+        self.btn_start.setEnabled(False)
+        self.btn_pause.setEnabled(True)
+        self.btn_stop.setEnabled(True)
+        self.btn_pause.setText("暂停")
+        self.worker.post("auto", **cfg)
+
+    def toggle_pause(self):
+        if not self._auto_running:
+            return
+        pausing = self.btn_pause.text() == "暂停"
+        self.worker.post("pause", flag=pausing)
+        self.btn_pause.setText("继续" if pausing else "暂停")
+
+    def stop_auto(self):
+        if self._auto_running:
+            self.worker.post("stop")
+
+    def _reset_auto_buttons(self):
+        self._auto_running = False
+        self.btn_start.setEnabled(True)
+        self.btn_pause.setEnabled(False)
+        self.btn_pause.setText("暂停")
+        self.btn_stop.setEnabled(False)
+
+    # ------------------------------------------------------------ worker 槽 --
+    def on_ready(self):
+        pass
+
+    def on_state(self, text):
+        self.lbl_state.setText(text)
+        if "已暂停" in text:
+            self.lbl_state.setStyleSheet("color:#BA7517;padding-left:6px;")
+        elif "停止" in text:
+            self.lbl_state.setStyleSheet("color:#A32D2D;padding-left:6px;")
+        else:
+            self.lbl_state.setStyleSheet("color:#5F5E5A;padding-left:6px;")
+
+    def on_progress(self, idx, total, x, y):
+        self.pbar.setRange(0, total)
+        self.pbar.setValue(idx)
+        self.lbl_count.setText("%d / %d" % (idx + 1, total))
+        self.lb_tx.setText("{:,}".format(x))
+        self.lb_ty.setText("{:,}".format(y))
+        self.canvas.target = (x, y)
+        self.canvas.update()
+        if self._auto_running:
+            self.sp_start.setValue(min(idx, self.sp_start.maximum()))
+
+    def on_position(self, x, y, extra):
+        self.lb_fx.setText("{:,}".format(x))
+        self.lb_fy.setText("{:,}".format(y))
+        self.canvas.feedback = (x, y)
+        self.canvas.update()
+
+    def on_point(self, rec):
+        self.records.append(rec)
+        self._done_count = rec["idx"]
+        self.canvas.add_point(rec["tx"], rec["ty"])
+        if rec["dx"] is not None:
+            self.lb_dx.setText("{:+,}".format(rec["dx"]))
+            self.lb_dy.setText("{:+,}".format(rec["dy"]))
+            color = "#0F6E56" if rec["status"] == "到位" else "#BA7517"
+        else:
+            self.lb_dx.setText("--")
+            self.lb_dy.setText("--")
+            color = "#888780"
+        self.lb_dx.setStyleSheet("color:%s;" % color)
+        self.lb_dy.setStyleSheet("color:%s;" % color)
+        self.pbar.setValue(rec["idx"])
+
+    def on_auto_end(self, reason, detail):
+        self._reset_auto_buttons()
+        self._save_breakpoint()
+        if reason == "abort":
+            self.lbl_state.setText("已停止（断点已保存）")
+            self.lbl_state.setStyleSheet("color:#A32D2D;padding-left:6px;")
+            QMessageBox.warning(self, "自动走位已停止",
+                                "%s\n\n已记录断点：第 %d 点。\n"
+                                "处理后把“起始序号”设为该值即可继续。"
+                                % (detail, max(0, self._done_count)))
+        else:
+            self.lbl_state.setText("已完成")
+            self.lbl_state.setStyleSheet("color:#0F6E56;padding-left:6px;")
+
+    # ---------------------------------------------------------------- 日志 --
+    def log(self, tag, text):
+        rec = (datetime.now().strftime("%H:%M:%S.%f")[:-3], tag, text)
+        self._log_records.append(rec)
+        self._logbuf.append(rec)
+
+    def on_log(self, tag, text):
+        self.log(tag, text)
+
+    def _fmt(self, rec):
+        t, tag, text = rec
+        color = {"TX": CLR_TX, "RX": CLR_RX, "WARN": CLR_WARN,
+                 "ERR": CLR_ERR, "IGN": "#9A9890"}.get(tag, CLR_INFO)
+        return ('<span style="color:#9A9890">%s</span>'
+                '<span style="color:%s">&#160;[%s]&#160;</span>'
+                '<span style="color:%s">%s</span>'
+                % (t, color, tag, color, html.escape(text)))
+
+    def _visible(self, rec):
+        _t, tag, text = rec
+        if tag == "TX" and not self.chk_tx.isChecked():
+            return False
+        if tag == "RX" and not self.chk_rx.isChecked():
+            return False
+        if tag in ("WARN", "ERR") and not self.chk_warn.isChecked():
+            return False
+        if tag == "IGN" and not self.chk_ignored.isChecked():
+            return False
+        kw = self.ed_filter.text().strip().lower()
+        return kw in text.lower() if kw else True
+
+    def _flush_log(self):
+        if self._need_rebuild:
+            self._need_rebuild = False
+            self._logbuf.clear()
+            self._rebuild_log()
+            return
+        if not self._logbuf:
+            return
+        chunk = self._logbuf
+        self._logbuf = []
+        sb = self.log_view.verticalScrollBar()
+        at_bottom = sb.value() >= sb.maximum() - 8
+        shown = [r for r in chunk if self._visible(r)]
+        for rec in shown:
+            self.log_view.appendHtml(self._fmt(rec))
+        if shown and (at_bottom or self.chk_scroll.isChecked()):
+            sb.setValue(sb.maximum())
+
+    def _rebuild_log(self):
+        self.log_view.clear()
+        for rec in self._log_records:
+            if self._visible(rec):
+                self.log_view.appendHtml(self._fmt(rec))
+        sb = self.log_view.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _on_filter_changed(self, *_args):
+        self._need_rebuild = True
+
+    def _on_ignored_toggled(self, *_args):
+        self.worker.post("ignored", flag=self.chk_ignored.isChecked())
+        self._need_rebuild = True
+
+    def clear_log(self):
+        self._log_records.clear()
+        self._logbuf.clear()
+        self.log_view.clear()
+
+    def save_log(self):
+        if not self._log_records:
+            QMessageBox.information(self, "提示", "暂无日志")
+            return
+        default = os.path.join(APP_DIR, "serial_log_%s.txt"
+                               % datetime.now().strftime("%Y%m%d_%H%M%S"))
+        path, _f = QFileDialog.getSaveFileName(self, "保存日志", default, "文本文件 (*.txt)")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                for t, tag, text in self._log_records:
+                    f.write("[%s] [%s] %s\n" % (t, tag, text))
+        except OSError as exc:
+            QMessageBox.critical(self, "保存失败", str(exc))
+            return
+        self.log("INFO", "日志已保存：%s" % path)
+
+    # ------------------------------------------------------------ CSV/断点 --
+    def _clear_track(self):
+        self.canvas.reset()
+
+    def export_csv(self):
+        if not self.records:
+            QMessageBox.information(self, "提示", "暂无走位记录")
+            return
+        default = os.path.join(APP_DIR, "xy_track_%s.csv"
+                               % datetime.now().strftime("%Y%m%d_%H%M%S"))
+        path, _f = QFileDialog.getSaveFileName(self, "导出走位记录", default, "CSV (*.csv)")
+        if not path:
+            return
+        try:
+            with open(path, "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f)
+                w.writerow(["序号", "目标X", "目标Y", "反馈X", "反馈Y",
+                            "第三字段", "ΔX", "ΔY", "耗时ms", "状态"])
+                for r in self.records:
+                    w.writerow([r["idx"], r["tx"], r["ty"],
+                                "" if r["fx"] is None else r["fx"],
+                                "" if r["fy"] is None else r["fy"],
+                                "" if r["extra"] is None else r["extra"],
+                                "" if r["dx"] is None else r["dx"],
+                                "" if r["dy"] is None else r["dy"],
+                                r["cost_ms"], r["status"]])
+        except OSError as exc:
+            QMessageBox.critical(self, "导出失败", str(exc))
+            return
+        self.log("INFO", "走位记录已导出：%s（%d 条）" % (path, len(self.records)))
+
+    def _save_breakpoint(self):
+        if not self._total_points:
+            return
+        data = {
+            "index": min(self._done_count, self._total_points),
+            "total": self._total_points,
+            "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        try:
+            with open(BP_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+        except OSError:
+            pass
+
+    def _load_breakpoint(self):
+        try:
+            with open(BP_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        try:
+            idx = int(data.get("index", 0) or 0)
+        except (TypeError, ValueError):
+            return
+        if idx > 0:
+            self._total_points = int(data.get("total", 0) or 0)
+            self.sp_start.setValue(min(idx, self.sp_start.maximum()))
+            self.log("INFO", "发现断点：上次停在第 %d 点（共 %s 点，%s），"
+                             "“起始序号”已自动填入，可直接继续"
+                     % (idx + 1, data.get("total", "?"), data.get("ts", "")))
+
+    # ---------------------------------------------------------------- 其他 --
+    def closeEvent(self, event):
+        self._save_breakpoint()
+        try:
+            self.worker.post("close")
+        except Exception:
+            pass
+        self.worker.shutdown(2000)
+        event.accept()
+
+
+# ----------------------------------------------------------------------------
+def main():
+    if hasattr(Qt, "AA_EnableHighDpiScaling"):
+        QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    if hasattr(Qt, "AA_UseHighDpiPixmaps"):
+        QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_TITLE)
+    app.setFont(QFont("Microsoft YaHei UI", 9))
+
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,911 @@
+# -*- coding: utf-8 -*-
+"""
+3_A4988 驱动板 · FA/FE 协议上位机（单文件版）
+
+依赖:   pip install pyqt5 pyserial
+运行:   直接运行本文件（PyCharm 右键 Run 即可）
+
+帧格式: FA | LEN | ADDR | FUNC | DATA[n] | FE      (LEN = n + 5, 大端)
+单位:   速度 = RPM，加速度 = RPM/s，位置 = 微步
+地址:   驱动板 ID，默认 1；电机号 1/2/3 = X/Y/Z
+
+设计要点:
+  1. 协议编解码和界面在同一文件，但分区清楚：上半部分是纯协议（不依赖 Qt/串口），
+     下半部分是界面。要改成 CLI 或嵌到别的程序里，直接拿上半部分就行。
+  2. 串口读放在 QThread 里，GUI 线程只做解析和刷新，不卡界面。
+  3. 收到不是帧的字节会单独标橙色一行 —— 那是固件 ASCII 调试输出或噪声，
+     排查"命令没反应"时先看这里，比猜协议有用。
+  4. A0/A1 都是两帧应答: 第一帧是"已受理/回零中"，第二帧才是结果，两次都记进日志。
+"""
+import sys
+import queue
+import time
+from dataclasses import dataclass, field
+
+# ==================================================================== 依赖
+try:
+    import serial
+    from serial.tools import list_ports
+    from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
+    from PyQt5.QtGui import QFont
+    from PyQt5.QtWidgets import (
+        QApplication, QMainWindow, QWidget, QLabel, QPushButton, QComboBox, QSpinBox,
+        QCheckBox, QGroupBox, QVBoxLayout, QHBoxLayout, QGridLayout, QFormLayout,
+        QRadioButton, QButtonGroup, QTextEdit, QSplitter, QMessageBox,
+        QScrollArea, QFrame,
+    )
+except ImportError as exc:
+    sys.stderr.write("缺少依赖: %s\n请先执行:  pip install pyqt5 pyserial\n" % exc)
+    sys.exit(2)
+
+
+# ####################################################################
+# #  第一部分：协议编解码（纯 Python，无 UI / 无串口依赖）
+# ####################################################################
+HEAD, TAIL = 0xFA, 0xFE
+LEN_MIN, LEN_MAX = 6, 32
+
+# ---------------- 功能码 ----------------
+F_BOOT = 0x55
+F_RESET = 0xA0
+F_MOVE_ABS = 0xA1
+F_MOVE_VEL = 0xA2
+F_STOP = 0xA3
+F_ENABLE = 0xA4
+F_GET_POS = 0xA5
+F_GET_STATE = 0xA6
+F_SET_U8 = 0xB0
+F_SET_U16 = 0xB1
+F_SET_U32 = 0xB2
+F_READ_PARAM = 0xB3
+
+FUNC_NAME = {
+    F_BOOT: "上电", F_RESET: "回零", F_MOVE_ABS: "绝对定位", F_MOVE_VEL: "速度模式",
+    F_STOP: "停止", F_ENABLE: "使能", F_GET_POS: "读位置", F_GET_STATE: "读状态",
+    F_SET_U8: "参数8", F_SET_U16: "参数16", F_SET_U32: "参数32",
+    F_READ_PARAM: "读参数",
+}
+
+SYS_TEXT = {
+    0x00: "正常", 0x01: "电机已失能", 0x02: "参数越界", 0x03: "轴号不存在",
+    0x04: "电机忙", 0x05: "限位已触发", 0x06: "回零故障",
+    0x08: "本机不支持", 0x09: "帧格式错误",
+}
+
+MOT_TEXT = {0: "空闲", 1: "回零中", 2: "位置模式运行中", 3: "速度模式运行中", 4: "电机故障"}
+
+RUN_RESET_TEXT = {0: "准备运行", 1: "回零中", 2: "回零完成", 3: "回零故障"}
+RUN_MOVE_TEXT = {0: "准备运行", 1: "运行中", 2: "运行完成"}
+SET_TEXT = {0: "成功", 1: "失败"}
+
+PARAM_CODE = {
+    0x01: "波特率(B2)", 0x02: "从机地址/拨码ID", 0x03: "细分", 0x05: "保持电流%(不支持)",
+}
+
+P_DIP_ID = 0x02          # B3 读参数: 从机地址 / 拨码 ID
+PARAM_INVALID = 0xFF     # B3 应答里 raw=0xFF 表示该参数本机不支持
+
+AXIS_NAME = {1: "X", 2: "Y", 3: "Z"}
+
+
+# ---------------- 组帧 ----------------
+def build(func, payload=b"", addr=1):
+    body = bytes(payload)
+    length = len(body) + 5
+    if not (LEN_MIN <= length <= LEN_MAX):
+        raise ValueError("帧长越界: %d" % length)
+    return bytes([HEAD, length, addr & 0x7F, func]) + body + bytes([TAIL])
+
+
+def u16(v):
+    return int(v).to_bytes(2, "big", signed=False)
+
+
+def u32(v):
+    return int(v).to_bytes(4, "big", signed=False)
+
+
+def f_reset(motor, addr=1):
+    return build(F_RESET, bytes([motor]), addr)
+
+
+def f_move_abs(motor, target, rpm, acc, addr=1):
+    sign = 1 if target < 0 else 0
+    return build(F_MOVE_ABS,
+                 bytes([motor]) + u32(rpm) + u16(acc) + bytes([sign]) + u32(abs(target)),
+                 addr)
+
+
+def f_move_vel(motor, rpm, acc, direction=0, addr=1):
+    return build(F_MOVE_VEL, bytes([motor, direction]) + u32(rpm) + u16(acc), addr)
+
+
+def f_stop(motor, addr=1):
+    return build(F_STOP, bytes([motor]), addr)
+
+
+def f_enable(motor, enable, addr=1):
+    return build(F_ENABLE, bytes([motor, 0 if enable else 1]), addr)
+
+
+def f_get_pos(motor, addr=1):
+    return build(F_GET_POS, bytes([motor]), addr)
+
+
+def f_get_state(motor, addr=1):
+    return build(F_GET_STATE, bytes([motor]), addr)
+
+
+def f_set_u8(code, value, addr=1):
+    return build(F_SET_U8, bytes([code, value]), addr)
+
+
+def f_read_param(code, addr=1):
+    """B3 读参数。code=0x02 读从机地址/拨码 ID。
+    应答: FA 08 <addr> B3 <code> <raw> <val> FE
+      raw = 拨码实时值(0=未启用或000, 0xFF=不支持), val = 当前生效地址"""
+    return build(F_READ_PARAM, bytes([code]), addr)
+
+
+# ---------------- 拆帧 ----------------
+class FrameParser:
+    """按 LEN 定界的流式解析器；数据域里的 0xFE 不会误判。
+    feed() 返回 (frames, garbage_bytes)
+        frames   —— 完整合法帧 list[bytes]
+        garbage  —— 被丢弃的非帧字节（用于在日志里提示"有噪声"）
+    """
+
+    def __init__(self):
+        self.buf = bytearray()
+
+    def feed(self, data):
+        self.buf.extend(data)
+        frames = []
+        garbage = bytearray()
+        while True:
+            while self.buf and self.buf[0] != HEAD:      # 帧头之前都是噪声
+                garbage.append(self.buf.pop(0))
+            if len(self.buf) < 2:
+                break
+            length = self.buf[1]
+            if not (LEN_MIN <= length <= LEN_MAX):
+                garbage.append(self.buf.pop(0))
+                continue
+            if len(self.buf) < length:
+                break
+            frame = bytes(self.buf[:length])
+            del self.buf[:length]
+            if frame[-1] == TAIL:
+                frames.append(frame)
+            else:
+                garbage.extend(frame)
+        return frames, bytes(garbage)
+
+
+@dataclass
+class Msg:
+    func: int
+    name: str
+    addr: int
+    motor: int = 0
+    text: str = ""
+    level: str = "info"          # ok / err / info
+    fields: dict = field(default_factory=dict)
+    raw: bytes = b""
+
+    @property
+    def axis(self):
+        return AXIS_NAME.get(self.motor, "?")
+
+
+def _ax(motor):
+    return AXIS_NAME.get(motor, "?%d" % motor)
+
+
+def decode(f):
+    """把一帧翻译成 Msg。字段按协议表 §4 的偏移逐条解析。"""
+    func = f[3]
+    m = Msg(func=func, name=FUNC_NAME.get(func, "0x%02X?" % func), addr=f[2], raw=f)
+
+    if func == F_BOOT:
+        m.text = "上电/复位通知，系统=%s" % SYS_TEXT.get(f[4], f[4])
+        m.level = "ok"
+
+    elif func == F_RESET:
+        m.motor = f[4]
+        run = f[5]
+        m.fields = {"运行": RUN_RESET_TEXT.get(run, run), "系统": SYS_TEXT.get(f[6], f[6])}
+        m.text = "电机%d(%s) %s，系统=%s" % (m.motor, _ax(m.motor), m.fields["运行"],
+                                            m.fields["系统"])
+        m.level = "err" if run == 3 else ("ok" if run == 2 else "info")
+
+    elif func == F_MOVE_ABS:
+        m.motor = f[4]
+        if len(f) == 9:                       # 返回1：已受理
+            m.fields = {"运行": RUN_MOVE_TEXT.get(f[5], f[5]),
+                        "设置": SET_TEXT.get(f[6], f[6]),
+                        "系统": SYS_TEXT.get(f[7], f[7])}
+            m.text = "电机%d(%s) 受理：设置=%s，%s" % (m.motor, _ax(m.motor),
+                                                     m.fields["设置"], m.fields["运行"])
+            m.level = "err" if f[6] == 1 else "ok"
+        elif len(f) == 13:                    # 返回2：走完
+            sign = f[6]
+            mag = int.from_bytes(f[7:11], "big")
+            pos = -mag if sign else mag
+            m.fields = {"运行": RUN_MOVE_TEXT.get(f[5], f[5]), "位置": pos,
+                        "系统": SYS_TEXT.get(f[11], f[11])}
+            m.text = "电机%d(%s) %s，位置=%+d，系统=%s" % (
+                m.motor, _ax(m.motor), m.fields["运行"], pos, m.fields["系统"])
+            m.level = "ok"
+        else:
+            m.text = "A1 长度异常(%d)" % len(f)
+            m.level = "err"
+
+    elif func == F_MOVE_VEL:
+        m.motor = f[4]
+        m.fields = {"设置": SET_TEXT.get(f[5], f[5]), "系统": SYS_TEXT.get(f[6], f[6])}
+        m.text = "电机%d(%s) 速度模式 设置=%s，系统=%s" % (
+            m.motor, _ax(m.motor), m.fields["设置"], m.fields["系统"])
+        m.level = "err" if f[5] == 1 else "ok"
+
+    elif func == F_STOP:
+        m.motor = f[4]
+        m.fields = {"系统": SYS_TEXT.get(f[5], f[5])}
+        m.text = "电机%d(%s) 已停止，系统=%s" % (m.motor, _ax(m.motor), m.fields["系统"])
+        m.level = "ok"
+
+    elif func == F_ENABLE:
+        m.motor = f[4]
+        m.fields = {"系统": SYS_TEXT.get(f[5], f[5])}
+        m.text = "电机%d(%s) 使能操作完成，系统=%s" % (m.motor, _ax(m.motor), m.fields["系统"])
+        m.level = "err" if f[5] != 0 else "ok"
+
+    elif func == F_GET_POS:
+        m.motor = f[4]
+        sign = f[5]
+        mag = int.from_bytes(f[6:10], "big")
+        pos = -mag if sign else mag
+        m.fields = {"位置": pos, "系统": SYS_TEXT.get(f[10], f[10])}
+        m.text = "电机%d(%s) 位置=%+d，系统=%s" % (m.motor, _ax(m.motor), pos, m.fields["系统"])
+        m.level = "err" if f[10] != 0x00 else "ok"
+
+    elif func == F_GET_STATE:
+        m.motor = f[4]
+        m.fields = {"电机状态": MOT_TEXT.get(f[5], f[5]), "系统": SYS_TEXT.get(f[6], f[6])}
+        m.text = "电机%d(%s) 状态=%s，系统=%s" % (m.motor, _ax(m.motor),
+                                               m.fields["电机状态"], m.fields["系统"])
+        m.level = "err" if f[5] == 4 else "ok"
+
+    elif func in (F_SET_U8, F_SET_U16, F_SET_U32):
+        m.fields = {"设置": SET_TEXT.get(f[4], f[4]), "系统": SYS_TEXT.get(f[5], f[5])}
+        m.text = "参数 设置=%s，系统=%s" % (m.fields["设置"], m.fields["系统"])
+        m.level = "err" if f[4] == 1 else "ok"
+
+    elif func == F_READ_PARAM:
+        if len(f) < 8:
+            m.text = "B3 长度异常(%d)，固件可能未实现读参数" % len(f)
+            m.level = "err"
+        else:
+            code = f[4]
+            raw, cur = f[5], f[6]
+            if raw == PARAM_INVALID:
+                m.text = "读参数 0x%02X：本机不支持" % code
+                m.level = "err"
+            else:
+                m.fields = {"拨码": raw, "地址": cur}
+                dip = "未启用/000" if raw == 0 else str(raw)
+                note = "" if raw in (0, cur) else "（拨码已改动，需复位生效）"
+                m.text = "从机地址：拨码=%s 当前地址=%d%s" % (dip, cur, note)
+                m.level = "warn" if note else "ok"
+
+    else:
+        m.text = "未知功能码 0x%02X（长度 %d）" % (func, len(f))
+        m.level = "err"
+    return m
+
+
+def hexs(data):
+    return " ".join("%02X" % b for b in data)
+
+
+def describe_tx(frame):
+    """给发送帧也来一句人话，日志里 TX/RX 对称。"""
+    func = frame[3]
+    name = FUNC_NAME.get(func, "0x%02X?" % func)
+    try:
+        if func == F_RESET:
+            return "%s 电机%d(%s)" % (name, frame[4], _ax(frame[4]))
+        if func == F_MOVE_ABS:
+            spd = int.from_bytes(frame[5:9], "big")
+            acc = int.from_bytes(frame[9:11], "big")
+            sign = frame[11]
+            mag = int.from_bytes(frame[12:16], "big")
+            return "%s 电机%d(%s) 目标=%+d 速度=%d RPM 加速度=%d RPM/s" % (
+                name, frame[4], _ax(frame[4]), -mag if sign else mag, spd, acc)
+        if func == F_MOVE_VEL:
+            spd = int.from_bytes(frame[6:10], "big")
+            acc = int.from_bytes(frame[10:12], "big")
+            return "%s 电机%d(%s) %s 速度=%d RPM 加速度=%d RPM/s" % (
+                name, frame[4], _ax(frame[4]), "反转" if frame[5] else "正转", spd, acc)
+        if func in (F_STOP, F_GET_POS, F_GET_STATE):
+            return "%s 电机%d(%s)" % (name, frame[4], _ax(frame[4]))
+        if func == F_ENABLE:
+            return "%s 电机%d(%s) %s" % (name, frame[4], _ax(frame[4]),
+                                         "失能" if frame[5] == 1 else "使能")
+        if func == F_SET_U8:
+            return "%s 参数码=0x%02X(%s) 值=%d" % (
+                name, frame[4], PARAM_CODE.get(frame[4], "?"), frame[5])
+        if func == F_READ_PARAM:
+            return "%s 参数码=0x%02X(%s)" % (
+                name, frame[4], PARAM_CODE.get(frame[4], "?"))
+    except IndexError:
+        pass
+    return name
+
+
+# ####################################################################
+# #  第二部分：串口线程
+# ####################################################################
+APP_TITLE = "3_A4988 驱动板 · FA/FE 协议上位机"
+BAUDS = ["9600", "19200", "38400", "57600", "115200"]
+
+
+class SerialWorker(QThread):
+    received = pyqtSignal(bytes)
+    failed = pyqtSignal(str)
+    opened = pyqtSignal(str)
+
+    def __init__(self, port, baud, parent=None):
+        super().__init__(parent)
+        self._port = port
+        self._baud = baud
+        self._txq = queue.Queue()
+        self._alive = False
+        self._ser = None
+
+    def send(self, data):
+        self._txq.put(data)
+
+    def stop(self):
+        self._alive = False
+
+    def run(self):
+        try:
+            self._ser = serial.Serial(self._port, self._baud, timeout=0,
+                                      bytesize=8, parity="N", stopbits=1)
+            self._ser.reset_input_buffer()
+        except Exception as exc:
+            self.failed.emit("打开 %s 失败: %s" % (self._port, exc))
+            return
+
+        self._alive = True
+        self.opened.emit(self._port)
+        while self._alive:
+            while True:                      # 1. 发
+                try:
+                    self._ser.write(self._txq.get_nowait())
+                except queue.Empty:
+                    break
+                except Exception as exc:
+                    self.failed.emit("发送失败: %s" % exc)
+                    self._alive = False
+                    break
+            try:                             # 2. 收
+                n = self._ser.in_waiting
+                if n:
+                    self.received.emit(self._ser.read(n))
+            except Exception as exc:
+                self.failed.emit("接收失败: %s" % exc)
+                break
+            time.sleep(0.005)
+        try:
+            if self._ser:
+                self._ser.close()
+        except Exception:
+            pass
+
+
+# ####################################################################
+# #  第三部分：主窗口
+# ####################################################################
+class MainWindow(QMainWindow):
+    COLORS = {"tx": "#1565c0", "ok": "#2e7d32", "err": "#c62828",
+              "info": "#6d6d6d", "warn": "#ef6c00"}
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_TITLE)
+        self.resize(1160, 740)
+        self.worker = None
+        self.parser = FrameParser()
+        self.axis = 1
+
+        self._build_ui()
+        self._refresh_ports()
+
+        # 轮询定时器必须先建好：_set_connected(False) 里会 setChecked(False)
+        self.poll = QTimer(self)
+        self.poll.setInterval(500)
+        self.poll.timeout.connect(self._on_poll)
+
+        # 扫描 ID 定时器：120ms 发一个地址，1~7 共约 0.9s
+        self._scanning = False
+        self._scan_addr = 0
+        self._scan_found = []
+        self.scan_timer = QTimer(self)
+        self.scan_timer.setInterval(120)
+        self.scan_timer.timeout.connect(self._scan_step)
+
+        self._set_connected(False)
+
+    # ---------------- UI ----------------
+    def _build_ui(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(10, 10, 10, 8)
+        outer.setSpacing(8)
+
+        outer.addWidget(self._build_conn_bar())
+
+        split = QSplitter(Qt.Horizontal)
+        split.addWidget(self._build_left())
+        split.addWidget(self._build_right())
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        split.setSizes([400, 700])
+        outer.addWidget(split, 1)
+
+        self.statusBar().showMessage("未连接")
+
+    def _build_conn_bar(self):
+        box = QGroupBox("串口")
+        lay = QHBoxLayout(box)
+        lay.setSpacing(8)
+
+        self.cmb_port = QComboBox()
+        self.cmb_port.setMinimumWidth(160)
+        lay.addWidget(QLabel("端口"))
+        lay.addWidget(self.cmb_port)
+
+        self.btn_refresh = QPushButton("刷新")
+        self.btn_refresh.clicked.connect(self._refresh_ports)
+        lay.addWidget(self.btn_refresh)
+
+        self.cmb_baud = QComboBox()
+        self.cmb_baud.addItems(BAUDS)
+        self.cmb_baud.setCurrentText("115200")
+        lay.addWidget(QLabel("波特率"))
+        lay.addWidget(self.cmb_baud)
+
+        self.spin_addr = QSpinBox()
+        self.spin_addr.setRange(1, 7)
+        self.spin_addr.setValue(1)
+        lay.addWidget(QLabel("从机地址"))
+        lay.addWidget(self.spin_addr)
+
+        self.btn_conn = QPushButton("连接")
+        self.btn_conn.setMinimumWidth(90)
+        self.btn_conn.clicked.connect(self._toggle_conn)
+        lay.addWidget(self.btn_conn)
+
+        self.lbl_conn = QLabel("● 未连接")
+        self.lbl_conn.setStyleSheet("color:#c62828;font-weight:bold;")
+        lay.addWidget(self.lbl_conn)
+        lay.addStretch(1)
+        return box
+
+    def _build_left(self):
+        # 控制面板内容较多(6 个分组), 小屏幕上会挤在一起 -> 套一层竖向滚动区
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(2, 2, 2, 2)
+        lay.setSpacing(10)
+
+        # --- 轴选择 ---
+        gb_axis = QGroupBox("电机")
+        hb = QHBoxLayout(gb_axis)
+        self.r_axes = {}
+        grp = QButtonGroup(self)
+        for no, nm in ((1, "1 / X"), (2, "2 / Y"), (3, "3 / Z")):
+            rb = QRadioButton(nm)
+            rb.setChecked(no == 1)
+            grp.addButton(rb)
+            self.r_axes[no] = rb
+            rb.toggled.connect(lambda on, n=no: self._on_axis(n) if on else None)
+            hb.addWidget(rb)
+        hb.addStretch(1)
+        lay.addWidget(gb_axis)
+
+        # --- 设备 ID（拨码 → 从机地址）：先识别，再交互 ---
+        gb_id = QGroupBox("设备 ID（拨码 → 从机地址）")
+        v = QVBoxLayout(gb_id)
+        row = QHBoxLayout()
+        self.btn_scan_id = QPushButton("扫描 1~7")
+        self.btn_read_id = QPushButton("读当前")
+        self.btn_scan_id.setToolTip(
+            "依次向地址 1~7 发送 B3 读参数(0x02)。\n"
+            "只有拨码等于该地址的板会应答；扫到唯一地址后自动切换。")
+        self.btn_read_id.setToolTip("对当前地址查一次拨码值")
+        self.btn_scan_id.clicked.connect(self._on_scan_id)
+        self.btn_read_id.clicked.connect(self._on_read_id)
+        row.addWidget(self.btn_scan_id)
+        row.addWidget(self.btn_read_id)
+        v.addLayout(row)
+
+        self.lbl_id = QLabel("拨码: —    地址: —")
+        self.lbl_id.setStyleSheet("font-weight:bold;")
+        v.addWidget(self.lbl_id)
+
+        self.chk_autoscan = QCheckBox("连接后自动扫描 ID")
+        self.chk_autoscan.setChecked(True)
+        v.addWidget(self.chk_autoscan)
+        lay.addWidget(gb_id)
+
+        # --- 细分（全局，三轴同步；放在状态区上面，属于"设置"不算"操作"）---
+        gb_par = QGroupBox("细分（三轴同步 · 改后自动回零）")
+        hb2 = QHBoxLayout(gb_par)
+        self.cmb_ms = QComboBox()
+        self.cmb_ms.addItems(["1 (全步)", "2", "4", "8", "16"])
+        self.cmb_ms.setCurrentIndex(4)
+        self.btn_ms = QPushButton("设置细分")
+        self.btn_ms.clicked.connect(self._on_microstep)
+        self.btn_ms.setToolTip("改细分后 position 归零、软限位作废，\n三轴会自动回零重新标定（约 30 秒），期间运动指令被拒。")
+        hb2.addWidget(QLabel("细分"))
+        hb2.addWidget(self.cmb_ms)
+        hb2.addWidget(self.btn_ms)
+        lay.addWidget(gb_par)
+
+        # --- 状态 ---
+        gb_st = QGroupBox("状态")
+        grid = QGridLayout(gb_st)
+        grid.setVerticalSpacing(6)
+        self.lbl_state = QLabel("—")
+        self.lbl_pos = QLabel("—")
+        self.lbl_sys = QLabel("—")
+        for i, (k, lab) in enumerate((("电机状态", self.lbl_state),
+                                      ("当前位置", self.lbl_pos),
+                                      ("系统状态", self.lbl_sys))):
+            grid.addWidget(QLabel(k), i, 0)
+            lab.setStyleSheet("font-weight:bold;")
+            grid.addWidget(lab, i, 1)
+        self.btn_q_state = QPushButton("查状态")
+        self.btn_q_pos = QPushButton("查位置")
+        self.btn_q_state.clicked.connect(lambda: self._tx(f_get_state(self.axis, self._addr())))
+        self.btn_q_pos.clicked.connect(lambda: self._tx(f_get_pos(self.axis, self._addr())))
+        grid.addWidget(self.btn_q_state, 3, 0)
+        grid.addWidget(self.btn_q_pos, 3, 1)
+
+        self.chk_poll = QCheckBox("自动轮询(500ms)")
+        grid.addWidget(self.chk_poll, 4, 0, 1, 2)
+        self.chk_poll.toggled.connect(self._on_poll_toggle)
+        lay.addWidget(gb_st)
+
+        # --- 使能 ---
+        gb_en = QGroupBox("使能")
+        hb = QHBoxLayout(gb_en)
+        self.btn_enable = QPushButton("使能")
+        self.btn_disable = QPushButton("失能")
+        self.btn_enable.clicked.connect(lambda: self._tx(f_enable(self.axis, True, self._addr())))
+        self.btn_disable.clicked.connect(lambda: self._tx(f_enable(self.axis, False, self._addr())))
+        hb.addWidget(self.btn_enable)
+        hb.addWidget(self.btn_disable)
+        lay.addWidget(gb_en)
+
+        # --- 速度模式 ---
+        gb_vel = QGroupBox("速度模式（连续转，直到停止）")
+        form = QFormLayout(gb_vel)
+        self.cmb_dir = QComboBox()
+        self.cmb_dir.addItems(["正转（位置增大）", "反转"])
+        self.sp_vel = self._spin(1, 600, 30, " RPM")
+        self.sp_vel_acc = self._spin(1, 100000, 100, " RPM/s")
+        form.addRow("方向", self.cmb_dir)
+        form.addRow("速度", self.sp_vel)
+        form.addRow("加速度", self.sp_vel_acc)
+        hb = QHBoxLayout()
+        self.btn_vel_run = QPushButton("开始")
+        self.btn_stop = QPushButton("停止")
+        self.btn_vel_run.clicked.connect(self._on_vel)
+        self.btn_stop.clicked.connect(lambda: self._tx(f_stop(self.axis, self._addr())))
+        hb.addWidget(self.btn_vel_run)
+        hb.addWidget(self.btn_stop)
+        form.addRow(hb)
+        lay.addWidget(gb_vel)
+
+        # --- 定位 ---
+        gb_pos = QGroupBox("绝对定位")
+        form = QFormLayout(gb_pos)
+        self.sp_target = self._spin(-2000000, 2000000, 3200, " 微步")
+        self.sp_pos_vel = self._spin(1, 600, 60, " RPM")
+        self.sp_pos_acc = self._spin(1, 100000, 200, " RPM/s")
+        form.addRow("目标位置", self.sp_target)
+        form.addRow("速度", self.sp_pos_vel)
+        form.addRow("加速度", self.sp_pos_acc)
+        hb = QHBoxLayout()
+        self.btn_goto = QPushButton("定位")
+        self.btn_home = QPushButton("回零")
+        self.btn_goto.clicked.connect(self._on_goto)
+        self.btn_home.clicked.connect(self._on_home)
+        hb.addWidget(self.btn_goto)
+        hb.addWidget(self.btn_home)
+        form.addRow(hb)
+        lay.addWidget(gb_pos)
+
+        lay.addStretch(1)
+
+        sa = QScrollArea()
+        sa.setWidget(inner)
+        sa.setWidgetResizable(True)              # 内部面板随视口宽度自适应
+        sa.setFrameShape(QFrame.NoFrame)
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)   # 只竖滚, 不横滚
+        sa.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        sa.setMinimumWidth(392)
+        return sa
+
+    def _build_right(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 0, 0, 0)
+
+        bar = QHBoxLayout()
+        self.chk_hex = QCheckBox("显示 HEX")
+        self.chk_hex.setChecked(True)
+        self.btn_clear = QPushButton("清空日志")
+        self.btn_clear.clicked.connect(lambda: self.log.clear())
+        bar.addWidget(self.chk_hex)
+        bar.addStretch(1)
+        bar.addWidget(self.btn_clear)
+        lay.addLayout(bar)
+
+        self.log = QTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setFont(QFont("Consolas", 9))
+        self.log.setStyleSheet("background:#fbfbfb;border:1px solid #ddd;")
+        lay.addWidget(self.log, 1)
+
+        tip = QLabel("提示：橙色行 = 收到的非协议字节（固件 ASCII 调试输出或噪声），"
+                     "排查「命令没反应」先看这里。")
+        tip.setStyleSheet("color:#777;")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+        return w
+
+    @staticmethod
+    def _spin(lo, hi, val, suffix=""):
+        s = QSpinBox()
+        s.setRange(lo, hi)
+        s.setValue(val)
+        if suffix:
+            s.setSuffix(suffix)
+        return s
+
+    # ---------------- 连接管理 ----------------
+    def _refresh_ports(self):
+        cur = self.cmb_port.currentText()
+        self.cmb_port.clear()
+        for p in list_ports.comports():
+            self.cmb_port.addItem("%s  (%s)" % (p.device, p.description), p.device)
+        if self.cmb_port.count() == 0:
+            self.cmb_port.addItem("未发现串口", None)
+        idx = self.cmb_port.findText(cur, Qt.MatchStartsWith)
+        if idx >= 0:
+            self.cmb_port.setCurrentIndex(idx)
+
+    def _toggle_conn(self):
+        if self.worker is not None:
+            self._disconnect()
+        else:
+            self._connect()
+
+    def _connect(self):
+        dev = self.cmb_port.currentData()
+        if not dev:
+            QMessageBox.warning(self, "提示", "没有可用串口")
+            return
+        self.worker = SerialWorker(dev, int(self.cmb_baud.currentText()), self)
+        self.worker.received.connect(self._on_bytes)
+        self.worker.failed.connect(self._on_fail)
+        self.worker.opened.connect(self._on_opened)
+        self.worker.start()
+
+    def _disconnect(self):
+        if self.worker:
+            self.worker.stop()
+            self.worker.wait(1000)
+            self.worker = None
+        self._set_connected(False)
+        self._log("断开连接", "info")
+
+    def _on_opened(self, port):
+        self._set_connected(True)
+        self._log("已连接 %s @ %s" % (port, self.cmb_baud.currentText()), "info")
+        self.statusBar().showMessage("已连接 %s，地址 %d" % (port, self._addr()))
+        if self.chk_autoscan.isChecked():
+            QTimer.singleShot(300, self._on_scan_id)
+
+    def _on_fail(self, msg):
+        self._log(msg, "err")
+        self._disconnect()
+
+    def _set_connected(self, ok):
+        for w in (self.btn_enable, self.btn_disable, self.btn_vel_run, self.btn_stop,
+                  self.btn_goto, self.btn_home, self.btn_q_state, self.btn_q_pos,
+                  self.btn_ms, self.btn_scan_id, self.btn_read_id):
+            w.setEnabled(ok)
+        self.btn_conn.setText("断开" if ok else "连接")
+        self.lbl_conn.setText("● 已连接" if ok else "● 未连接")
+        self.lbl_conn.setStyleSheet(
+            "color:%s;font-weight:bold;" % ("#2e7d32" if ok else "#c62828"))
+        self.chk_poll.setEnabled(ok)
+        self.chk_autoscan.setEnabled(ok)
+        if not ok:
+            self.chk_poll.setChecked(False)
+            self.poll.stop()
+            self.scan_timer.stop()
+            self._scanning = False
+
+    # ---------------- 收发 ----------------
+    def _addr(self):
+        return self.spin_addr.value()
+
+    def _tx(self, frame):
+        if self.worker is None:
+            self._log("未连接，命令未发送", "err")
+            return
+        self.worker.send(frame)
+        line = "TX  %-46s  %s" % (describe_tx(frame),
+                                  hexs(frame) if self.chk_hex.isChecked() else "")
+        self._log(line.rstrip(), "tx")
+
+    def _on_bytes(self, data):
+        frames, garbage = self.parser.feed(data)
+        if garbage:
+            show = garbage[:24]
+            suffix = " ...(共 %d 字节)" % len(garbage) if len(garbage) > len(show) else ""
+            self._log("~~  非协议字节  %s%s" % (hexs(show), suffix), "warn")
+        for f in frames:
+            msg = decode(f)
+            # 扫描期间: 记录应答地址（只有拨码==该地址的板才会回）
+            if (self._scanning and msg.func == F_READ_PARAM
+                    and "地址" in msg.fields and msg.addr not in self._scan_found):
+                self._scan_found.append(msg.addr)
+                self._log("↑ 地址 %d 应答（拨码=%s）"
+                          % (msg.addr, msg.fields["拨码"]), "ok")
+            self._apply(msg)
+            hexpart = hexs(f) if self.chk_hex.isChecked() else ""
+            self._log(("RX  %-46s  %s" % (msg.text, hexpart)).rstrip(), msg.level)
+
+    def _apply(self, msg):
+        """把收到的状态写回界面（只处理当前轴 + 当前地址的）。"""
+        # B3 读参数与地址无关（正是用它来发现地址），先处理
+        if msg.func == F_READ_PARAM and "拨码" in msg.fields:
+            raw = msg.fields["拨码"]
+            self.lbl_id.setText("拨码: %s    地址: %d"
+                                % ("未启用/000" if raw == 0 else raw,
+                                   msg.fields["地址"]))
+        # 其他帧只接受当前地址，避免多板挂在同一 485 上互相覆盖
+        if msg.addr != self._addr():
+            return
+        if msg.motor and msg.motor != self.axis:
+            return
+        if msg.func == F_GET_STATE and "电机状态" in msg.fields:
+            self.lbl_state.setText(msg.fields["电机状态"])
+        elif msg.func == F_GET_POS and "位置" in msg.fields:
+            self.lbl_pos.setText("%+d 微步" % msg.fields["位置"])
+        elif msg.func == F_MOVE_ABS and "位置" in msg.fields:
+            self.lbl_pos.setText("%+d 微步" % msg.fields["位置"])
+        if "系统" in msg.fields:
+            txt = msg.fields["系统"]
+            self.lbl_sys.setText(txt)
+            self.lbl_sys.setStyleSheet(
+                "font-weight:bold;color:%s;" % ("#c62828" if msg.level == "err" else "#2e7d32"))
+        if msg.func == F_ENABLE:
+            self.lbl_state.setText("已使能" if msg.level == "ok" else "失能/失败")
+
+    # ---------------- 设备 ID / 拨码 ----------------
+    def _on_scan_id(self):
+        if self.worker is None:
+            self._log("未连接，无法扫描", "err")
+            return
+        self._scan_found = []
+        self._scan_addr = 0
+        self._scanning = True
+        self._log("扫描从机地址 1~7（B3 读参数 0x%02X）…" % P_DIP_ID, "info")
+        self.scan_timer.start()
+        self._scan_step()
+
+    def _scan_step(self):
+        if self._scan_addr >= 7:
+            self.scan_timer.stop()
+            QTimer.singleShot(150, self._scan_done)   # 等最后一帧应答回来再判定
+            return
+        self._scan_addr += 1
+        self._tx(f_read_param(P_DIP_ID, self._scan_addr))
+
+    def _scan_done(self):
+        self._scanning = False
+        if not self._scan_found:
+            self._log("未发现设备：确认串口/波特率/供电，"
+                      "以及固件是否已支持 B3 读参数（旧固件会静默丢弃）", "err")
+            return
+        if len(self._scan_found) == 1:
+            a = self._scan_found[0]
+            self.spin_addr.setValue(a)
+            self.lbl_id.setText("拨码: %d    地址: %d" % (a, a))
+            self.statusBar().showMessage("已识别设备地址 %d" % a)
+            self._log("识别到设备地址 %d，已自动切换" % a, "ok")
+        else:
+            self._log("发现多个地址 %s（多板冲突或拨码重复），请手动选当前地址"
+                      % self._scan_found, "warn")
+
+    def _on_read_id(self):
+        self._tx(f_read_param(P_DIP_ID, self._addr()))
+
+    # ---------------- 动作 ----------------
+    def _on_axis(self, no):
+        self.axis = no
+        for lbl in (self.lbl_state, self.lbl_pos, self.lbl_sys):
+            lbl.setText("—")
+        if self.chk_poll.isChecked():
+            self._on_poll()
+
+    def _on_poll_toggle(self, on):
+        if on:
+            self.poll.start()
+            self._on_poll()
+        else:
+            self.poll.stop()
+
+    def _on_poll(self):
+        if self.worker is None:
+            return
+        self._tx(f_get_state(self.axis, self._addr()))
+        self._tx(f_get_pos(self.axis, self._addr()))
+
+    def _on_vel(self):
+        self._tx(f_move_vel(self.axis, self.sp_vel.value(), self.sp_vel_acc.value(),
+                            self.cmb_dir.currentIndex(), self._addr()))
+
+    def _on_goto(self):
+        self._tx(f_move_abs(self.axis, self.sp_target.value(), self.sp_pos_vel.value(),
+                            self.sp_pos_acc.value(), self._addr()))
+
+    def _on_home(self):
+        self._tx(f_reset(self.axis, self._addr()))
+        self.lbl_state.setText("回零中…")
+        self._log("回零可能持续 5~30 秒，第二帧才算结果（02 完成 / 03 故障）", "info")
+
+    def _on_microstep(self):
+        val = [1, 2, 4, 8, 16][self.cmb_ms.currentIndex()]
+        self._tx(f_set_u8(0x03, val, self._addr()))
+
+    # ---------------- 日志 ----------------
+    def _log(self, text, level="info"):
+        color = self.COLORS.get(level, "#333")
+        stamp = time.strftime("%H:%M:%S")
+        html = ('<span style="color:#aaa">%s</span>&nbsp;'
+                '<span style="color:%s">%s</span>' % (stamp, color, self._esc(text)))
+        self.log.append(html)
+        sb = self.log.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    @staticmethod
+    def _esc(s):
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    def closeEvent(self, ev):
+        self._disconnect()
+        super().closeEvent(ev)
+
+
+def main():
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    w = MainWindow()
+    w.show()
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()
