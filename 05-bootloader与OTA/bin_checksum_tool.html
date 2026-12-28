@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>BIN 文件累加和校验工具</title>
+    <style>
+        :root {
+            --bg: #0f0f1a;
+            --card-bg: #1a1a2e;
+            --border: #2a2a4a;
+            --text: #e0e0e0;
+            --text-muted: #8888aa;
+            --accent: #00d4aa;
+            --accent-dim: #00d4aa33;
+            --danger: #ff6b6b;
+            --warning: #ffb347;
+            --radius: 12px;
+            --font-mono: 'Cascadia Code', 'Fira Code', 'JetBrains Mono', 'Consolas', monospace;
+        }
+
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        body {
+            background: var(--bg);
+            color: var(--text);
+            font-family: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
+
+        .container {
+            width: 100%;
+            max-width: 640px;
+        }
+
+        h1 {
+            text-align: center;
+            font-size: 1.5rem;
+            font-weight: 600;
+            margin-bottom: 24px;
+            color: var(--accent);
+            letter-spacing: 0.5px;
+        }
+
+        /* Drop zone */
+        .drop-zone {
+            background: var(--card-bg);
+            border: 2px dashed var(--border);
+            border-radius: var(--radius);
+            padding: 48px 24px;
+            text-align: center;
+            cursor: pointer;
+            transition: all 0.25s ease;
+            position: relative;
+        }
+        .drop-zone:hover,
+        .drop-zone.drag-over {
+            border-color: var(--accent);
+            background: var(--accent-dim);
+        }
+        .drop-zone.has-file {
+            border-style: solid;
+            border-color: var(--accent);
+            padding: 28px 24px;
+        }
+        .drop-zone-icon {
+            font-size: 3rem;
+            margin-bottom: 12px;
+            opacity: 0.6;
+        }
+        .drop-zone.has-file .drop-zone-icon {
+            opacity: 1;
+        }
+        .drop-zone-text {
+            font-size: 0.95rem;
+            color: var(--text-muted);
+        }
+        .drop-zone-hint {
+            font-size: 0.8rem;
+            color: var(--text-muted);
+            opacity: 0.6;
+            margin-top: 6px;
+        }
+        input[type="file"] {
+            position: absolute;
+            inset: 0;
+            opacity: 0;
+            cursor: pointer;
+        }
+
+        /* Result card */
+        .result-card {
+            margin-top: 20px;
+            background: var(--card-bg);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            overflow: hidden;
+        }
+        .result-row {
+            display: flex;
+            align-items: center;
+            padding: 16px 20px;
+            border-bottom: 1px solid var(--border);
+        }
+        .result-row:last-child {
+            border-bottom: none;
+        }
+        .result-label {
+            width: 140px;
+            font-size: 0.85rem;
+            color: var(--text-muted);
+            flex-shrink: 0;
+        }
+        .result-value {
+            font-family: var(--font-mono);
+            font-size: 0.95rem;
+            word-break: break-all;
+        }
+        .result-value.checksum {
+            color: var(--accent);
+            font-size: 1.2rem;
+            font-weight: 700;
+            letter-spacing: 1px;
+        }
+        .result-value.size {
+            color: #c0c0e0;
+        }
+        .result-value.filename {
+            color: #ccc;
+        }
+
+        /* Byte order toggle */
+        .byte-order-row {
+            display: flex;
+            align-items: center;
+            padding: 12px 20px;
+            border-bottom: 1px solid var(--border);
+            gap: 10px;
+        }
+        .byte-order-label {
+            font-size: 0.85rem;
+            color: var(--text-muted);
+        }
+        .byte-order-btn {
+            padding: 4px 14px;
+            border-radius: 6px;
+            border: 1px solid var(--border);
+            background: transparent;
+            color: var(--text);
+            cursor: pointer;
+            font-size: 0.82rem;
+            transition: all 0.15s;
+            font-family: var(--font-mono);
+        }
+        .byte-order-btn:hover {
+            border-color: var(--accent);
+        }
+        .byte-order-btn.active {
+            background: var(--accent-dim);
+            border-color: var(--accent);
+            color: var(--accent);
+        }
+
+        /* Checksum as bytes */
+        .checksum-bytes {
+            display: flex;
+            gap: 6px;
+            flex-wrap: wrap;
+        }
+        .checksum-byte {
+            display: inline-block;
+            background: #16213e;
+            border: 1px solid var(--border);
+            border-radius: 4px;
+            padding: 2px 8px;
+            font-family: var(--font-mono);
+            font-size: 0.85rem;
+            color: var(--warning);
+        }
+
+        /* Status badges */
+        .status-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 12px;
+            border-radius: 20px;
+            font-size: 0.78rem;
+            font-weight: 600;
+        }
+        .status-badge.match {
+            background: #00d4aa22;
+            color: var(--accent);
+        }
+        .status-badge.mismatch {
+            background: #ff6b6b22;
+            color: var(--danger);
+        }
+
+        /* Progress */
+        .progress-bar-outer {
+            height: 4px;
+            background: var(--border);
+            border-radius: 2px;
+            margin: 0 20px 16px;
+            overflow: hidden;
+        }
+        .progress-bar-inner {
+            height: 100%;
+            background: var(--accent);
+            border-radius: 2px;
+            transition: width 0.15s ease;
+        }
+
+        /* Compare section */
+        .compare-section {
+            margin-top: 20px;
+        }
+        .compare-input-row {
+            display: flex;
+            gap: 10px;
+            align-items: center;
+            padding: 12px 20px;
+        }
+        .compare-input {
+            flex: 1;
+            background: transparent;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 8px 12px;
+            color: var(--text);
+            font-family: var(--font-mono);
+            font-size: 0.9rem;
+            outline: none;
+            transition: border-color 0.15s;
+        }
+        .compare-input:focus {
+            border-color: var(--accent);
+        }
+        .compare-input::placeholder {
+            color: #555;
+        }
+        .compare-result {
+            padding: 10px 20px 16px;
+            font-size: 0.85rem;
+        }
+
+        /* Reset btn */
+        .reset-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            background: transparent;
+            border: 1px solid var(--border);
+            color: var(--text-muted);
+            padding: 6px 14px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 0.82rem;
+            margin-top: 12px;
+            transition: all 0.15s;
+        }
+        .reset-btn:hover {
+            border-color: var(--danger);
+            color: var(--danger);
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>BIN 文件累加和校验工具</h1>
+
+        <!-- Drop zone -->
+        <div class="drop-zone" id="dropZone">
+            <div class="drop-zone-icon">&#128196;</div>
+            <div class="drop-zone-text" id="dropText">拖拽 .bin 文件到此处，或点击选择</div>
+            <div class="drop-zone-hint">支持大文件，纯前端计算</div>
+            <input type="file" id="fileInput" accept=".bin">
+        </div>
+
+        <!-- Result card (hidden initially) -->
+        <div class="result-card" id="resultCard" style="display:none;">
+            <div class="result-row">
+                <span class="result-label">文件名</span>
+                <span class="result-value filename" id="rFilename">-</span>
+            </div>
+            <div class="result-row">
+                <span class="result-label">文件大小</span>
+                <span class="result-value size" id="rSize">-</span>
+            </div>
+            <div class="result-row">
+                <span class="result-label">字节总数</span>
+                <span class="result-value" id="rByteCount" style="font-family:var(--font-mono);">-</span>
+            </div>
+            <div class="progress-bar-outer" id="progressOuter" style="display:none;">
+                <div class="progress-bar-inner" id="progressBar" style="width:0%"></div>
+            </div>
+            <div class="result-row">
+                <span class="result-label">累加和 (hex)</span>
+                <span class="result-value checksum" id="rChecksum">-</span>
+            </div>
+            <div class="result-row">
+                <span class="result-label">累加和 (dec)</span>
+                <span class="result-value" id="rChecksumDec" style="font-family:var(--font-mono);">-</span>
+            </div>
+            <div class="byte-order-row">
+                <span class="byte-order-label">字节序:</span>
+                <button class="byte-order-btn active" onclick="setByteOrder('big')">Big Endian</button>
+                <button class="byte-order-btn" onclick="setByteOrder('little')" id="btnLE">Little Endian</button>
+            </div>
+            <div class="result-row">
+                <span class="result-label">按字节拆分</span>
+                <span class="checksum-bytes" id="rBytes">-</span>
+            </div>
+            <div class="result-row">
+                <span class="result-label">IAP 协议帧</span>
+                <span class="result-value" id="rIapFrame" style="font-family:var(--font-mono);">-</span>
+            </div>
+            <div class="result-row">
+                <span class="result-label">C 代码</span>
+                <span class="result-value" id="rCCode" style="font-family:var(--font-mono); font-size:0.82rem; color:#a0a0c0;">-</span>
+            </div>
+        </div>
+
+        <!-- Compare section (hidden initially) -->
+        <div class="compare-section" id="compareSection" style="display:none;">
+            <div class="result-card">
+                <div class="compare-input-row">
+                    <span style="font-size:0.85rem;color:var(--text-muted);white-space:nowrap;">对比校验值:</span>
+                    <input class="compare-input" id="compareInput" type="text" placeholder="输入十六进制值, 如 0x0016F199">
+                </div>
+                <div class="compare-result" id="compareResult"></div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const dropZone = document.getElementById('dropZone');
+        const fileInput = document.getElementById('fileInput');
+        const resultCard = document.getElementById('resultCard');
+        const compareSection = document.getElementById('compareSection');
+        const progressOuter = document.getElementById('progressOuter');
+        const progressBar = document.getElementById('progressBar');
+
+        let currentChecksum = null;
+        let byteOrder = 'big'; // 'big' or 'little'
+
+        // --- Drag & drop ---
+        dropZone.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            dropZone.classList.add('drag-over');
+        });
+        dropZone.addEventListener('dragleave', () => {
+            dropZone.classList.remove('drag-over');
+        });
+        dropZone.addEventListener('drop', (e) => {
+            e.preventDefault();
+            dropZone.classList.remove('drag-over');
+            const files = e.dataTransfer.files;
+            if (files.length > 0) processFile(files[0]);
+        });
+        fileInput.addEventListener('change', () => {
+            if (fileInput.files.length > 0) processFile(fileInput.files[0]);
+        });
+
+        // --- Click to re-select ---
+        dropZone.addEventListener('click', (e) => {
+            if (e.target === fileInput) return; // already clicking input
+        });
+
+        // --- Byte order toggle ---
+        function setByteOrder(order) {
+            byteOrder = order;
+            document.querySelectorAll('.byte-order-btn').forEach(b => b.classList.remove('active'));
+            if (order === 'big') {
+                document.querySelector('.byte-order-btn').classList.add('active');
+            } else {
+                document.getElementById('btnLE').classList.add('active');
+            }
+            if (currentChecksum !== null) updateDisplay();
+        }
+
+        // --- Process file ---
+        async function processFile(file) {
+            // Show UI
+            dropZone.classList.add('has-file');
+            document.getElementById('dropText').textContent = file.name;
+            resultCard.style.display = '';
+            compareSection.style.display = '';
+            document.getElementById('rFilename').textContent = file.name;
+            document.getElementById('rSize').textContent = formatSize(file.size);
+            document.getElementById('rByteCount').textContent = file.size.toLocaleString() + '  (0x' + file.size.toString(16).toUpperCase() + ')';
+            document.getElementById('rChecksum').textContent = '计算中...';
+            document.getElementById('rChecksumDec').textContent = '-';
+            document.getElementById('rBytes').textContent = '-';
+            document.getElementById('rIapFrame').textContent = '-';
+            document.getElementById('rCCode').textContent = '-';
+            document.getElementById('compareResult').textContent = '';
+            progressOuter.style.display = '';
+            progressBar.style.width = '0%';
+
+            // Calculate checksum in chunks to avoid UI freeze
+            const CHUNK_SIZE = 256 * 1024; // 256KB per chunk
+            let checksum = 0;
+            let offset = 0;
+
+            while (offset < file.size) {
+                const end = Math.min(offset + CHUNK_SIZE, file.size);
+                const blob = file.slice(offset, end);
+                const buf = await blob.arrayBuffer();
+                const bytes = new Uint8Array(buf);
+
+                for (let i = 0; i < bytes.length; i++) {
+                    checksum += bytes[i];
+                }
+
+                offset = end;
+                const pct = Math.round((offset / file.size) * 100);
+                progressBar.style.width = pct + '%';
+            }
+
+            // 32-bit wrap
+            checksum = checksum >>> 0;
+            currentChecksum = checksum;
+
+            updateDisplay();
+
+            // Hide progress
+            setTimeout(() => { progressOuter.style.display = 'none'; }, 600);
+        }
+
+        function updateDisplay() {
+            const cs = currentChecksum;
+            const hexStr = '0x' + cs.toString(16).toUpperCase().padStart(8, '0');
+
+            document.getElementById('rChecksum').textContent = hexStr;
+            document.getElementById('rChecksumDec').textContent = cs.toLocaleString();
+
+            // Byte split
+            const b0 = (cs >> 24) & 0xFF;
+            const b1 = (cs >> 16) & 0xFF;
+            const b2 = (cs >> 8) & 0xFF;
+            const b3 = cs & 0xFF;
+
+            if (byteOrder === 'big') {
+                document.getElementById('rBytes').innerHTML = `
+                    <span class="checksum-byte">${hex(b0)}</span>
+                    <span class="checksum-byte">${hex(b1)}</span>
+                    <span class="checksum-byte">${hex(b2)}</span>
+                    <span class="checksum-byte">${hex(b3)}</span>
+                `;
+                document.getElementById('rIapFrame').textContent =
+                    `[${hex(b3)} ${hex(b2)} ${hex(b1)} ${hex(b0)}] (小端发送)`;
+                document.getElementById('rCCode').textContent =
+                    `uint8_t iap_frame[] = {0x${hex(b3)}, 0x${hex(b2)}, 0x${hex(b1)}, 0x${hex(b0)}};`;
+            } else {
+                document.getElementById('rBytes').innerHTML = `
+                    <span class="checksum-byte">${hex(b3)}</span>
+                    <span class="checksum-byte">${hex(b2)}</span>
+                    <span class="checksum-byte">${hex(b1)}</span>
+                    <span class="checksum-byte">${hex(b0)}</span>
+                `;
+                document.getElementById('rIapFrame').textContent =
+                    `[${hex(b3)} ${hex(b2)} ${hex(b1)} ${hex(b0)}] (小端发送)`;
+                document.getElementById('rCCode').textContent =
+                    `uint8_t iap_frame[] = {0x${hex(b3)}, 0x${hex(b2)}, 0x${hex(b1)}, 0x${hex(b0)}};`;
+            }
+
+            // Re-run compare if input has value
+            const cmpVal = document.getElementById('compareInput').value.trim();
+            if (cmpVal) doCompare();
+        }
+
+        function hex(b) {
+            return b.toString(16).toUpperCase().padStart(2, '0');
+        }
+
+        function formatSize(bytes) {
+            if (bytes < 1024) return bytes + ' B';
+            if (bytes < 1048576) return (bytes / 1024).toFixed(2) + ' KB';
+            return (bytes / 1048576).toFixed(2) + ' MB';
+        }
+
+        // --- Compare ---
+        document.getElementById('compareInput').addEventListener('input', doCompare);
+
+        function doCompare() {
+            const input = document.getElementById('compareInput').value.trim();
+            const resultEl = document.getElementById('compareResult');
+            if (!input || currentChecksum === null) {
+                resultEl.innerHTML = '';
+                return;
+            }
+
+            // Parse hex input
+            let parsed = null;
+            let clean = input.replace(/^0x/i, '').replace(/[\s_]/g, '');
+            if (/^[0-9a-fA-F]{1,8}$/.test(clean)) {
+                parsed = parseInt(clean, 16);
+            }
+
+            if (parsed === null) {
+                resultEl.innerHTML = '<span style="color:var(--danger);">&#9888; 无法解析输入，请使用十六进制格式 (如 0x0016F199)</span>';
+                return;
+            }
+
+            const match = (parsed >>> 0) === (currentChecksum >>> 0);
+            if (match) {
+                resultEl.innerHTML = '<span class="status-badge match">&#10004; 校验一致!</span>';
+            } else {
+                const diff = ((currentChecksum >>> 0) - (parsed >>> 0)) >>> 0;
+                resultEl.innerHTML = `
+                    <span class="status-badge mismatch">&#10008; 校验不一致</span>
+                    <span style="margin-left:10px;font-size:0.8rem;color:var(--text-muted);">
+                        差值: 0x${diff.toString(16).toUpperCase().padStart(8, '0')}
+                        (${diff > 0x80000000 ? '-' + (0x100000000 - diff) : '+' + diff})
+                    </span>
+                `;
+            }
+        }
+    </script>
+</body>
+</html>
